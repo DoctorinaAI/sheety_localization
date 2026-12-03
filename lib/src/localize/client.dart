@@ -99,9 +99,13 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     required this.endpoint,
     this.workers = 6,
     this.retries = 3,
+    int requestsPerMinute = 0,
     this.systemPrompt,
     this.timeout = const Duration(seconds: 120),
-  }) : _available = workers < 1 ? 1 : workers;
+  })  : _available = workers < 1 ? 1 : workers,
+        _requestSpacing = requestsPerMinute <= 0
+            ? 0
+            : (Duration.microsecondsPerSecond * 60 / requestsPerMinute).ceil();
 
   /// API key for the provider. An empty key can be used for a local server.
   final String apiKey;
@@ -148,6 +152,9 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
 
   int _available;
   final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+  final int _requestSpacing;
+  final Stopwatch _clock = Stopwatch()..start();
+  int _nextRequestAt = 0;
 
   Future<void> _acquire() {
     if (_available > 0) {
@@ -170,6 +177,26 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
   String _redactKey(String message) =>
       apiKey.isEmpty ? message : message.replaceAll(apiKey, '[redacted]');
 
+  Future<void> _waitForRequestSlot() async {
+    while (true) {
+      final now = _clock.elapsedMicroseconds;
+      final wait = _nextRequestAt - now;
+      if (wait <= 0) {
+        _nextRequestAt = now + _requestSpacing;
+        return;
+      }
+      await Future<void>.delayed(Duration(microseconds: wait));
+    }
+  }
+
+  void _pauseOnRateLimit(io.HttpHeaders headers, String body) {
+    final delay = _rateLimitDelay(headers, body);
+    if (delay <= Duration.zero) return;
+    // A 429 applies to the provider queue, including workers with new work.
+    final resumeAt = _clock.elapsedMicroseconds + delay.inMicroseconds;
+    if (resumeAt > _nextRequestAt) _nextRequestAt = resumeAt;
+  }
+
   Future<LocalizationResponse> _post(
     io.HttpClient client,
     Map<String, Object?> body,
@@ -181,6 +208,9 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     request.add(utf8.encode(jsonEncode(body)));
     final response = await request.close();
     final responseBody = await utf8.decoder.bind(response).join();
+    if (response.statusCode == io.HttpStatus.tooManyRequests) {
+      _pauseOnRateLimit(response.headers, responseBody);
+    }
     if (response.statusCode != io.HttpStatus.ok) {
       throw _apiError(
         _redactKey(responseBody),
@@ -217,6 +247,7 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
       final body = _requestBody(prompt, schema);
       for (var attempt = 1;; attempt++) {
         try {
+          await _waitForRequestSlot();
           return await _attempt(body);
         } on LocalizationResponseException {
           // The caller splits an unusable response into shorter requests.
@@ -239,11 +270,14 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
 /// OpenAI Responses API client.
 class OpenAIClient extends _HttpLocalizationClient {
   /// Creates a client bound to an OpenAI API key.
+  ///
+  /// Set [requestsPerMinute] to pace all requests, including retries.
   OpenAIClient({
     required super.apiKey,
     super.model = defaultModel,
     super.workers,
     super.retries,
+    super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
     Uri? endpoint,
@@ -419,22 +453,28 @@ class OpenAIClient extends _HttpLocalizationClient {
 /// OpenAI-compatible Chat Completions client.
 class ChatCompletionsClient extends _HttpLocalizationClient {
   /// Creates a client for a custom endpoint. A local server may omit [apiKey].
+  ///
+  /// Set [requestsPerMinute] to pace all requests, including retries.
   ChatCompletionsClient({
     super.apiKey = '',
     required super.model,
     required super.endpoint,
     super.workers,
     super.retries,
+    super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
   }) : _openRouter = false;
 
   /// Creates a client using OpenRouter's Chat Completions API.
+  ///
+  /// Set [requestsPerMinute] to pace all requests, including retries.
   ChatCompletionsClient.openRouter({
     required super.apiKey,
     required super.model,
     super.workers,
     super.retries,
+    super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
     Uri? endpoint,
@@ -494,11 +534,14 @@ class ChatCompletionsClient extends _HttpLocalizationClient {
 /// Google Gemini API client.
 class GeminiClient extends _HttpLocalizationClient {
   /// Creates a client for the Gemini Developer API.
+  ///
+  /// Set [requestsPerMinute] to pace all requests, including retries.
   GeminiClient({
     required super.apiKey,
     super.model = defaultModel,
     super.workers,
     super.retries,
+    super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
     Uri? endpoint,
@@ -582,11 +625,14 @@ class GeminiClient extends _HttpLocalizationClient {
 /// Anthropic Messages API client for Claude.
 class ClaudeClient extends _HttpLocalizationClient {
   /// Creates a client for the Claude API.
+  ///
+  /// Set [requestsPerMinute] to pace all requests, including retries.
   ClaudeClient({
     required super.apiKey,
     super.model = defaultModel,
     super.workers,
     super.retries,
+    super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
     Uri? endpoint,
@@ -682,6 +728,48 @@ void _checkFinishReason(
       'Incomplete response from $provider (reason: $reason)',
     );
   }
+}
+
+Duration _rateLimitDelay(io.HttpHeaders headers, String body) {
+  final metadata = <String, String>{};
+  try {
+    // OpenRouter sometimes supplies upstream headers only in the JSON body.
+    if (jsonDecode(body)
+        case {
+          'error': {'metadata': {'headers': Map<String, Object?> values}},
+        }) {
+      for (final MapEntry(:key, :value) in values.entries) {
+        if (value is String || value is num) {
+          metadata[key.toLowerCase()] = value.toString();
+        }
+      }
+    }
+  } on FormatException {
+    // Some gateways return a plain-text error body.
+  }
+
+  final now = DateTime.now();
+  final retryAfter = headers.value('retry-after') ?? metadata['retry-after'];
+  if (retryAfter != null) {
+    final seconds = int.tryParse(retryAfter);
+    if (seconds != null && seconds > 0) return Duration(seconds: seconds);
+    if (seconds == null) {
+      try {
+        final delay = io.HttpDate.parse(retryAfter).difference(now);
+        if (delay > Duration.zero) return delay;
+      } on io.HttpException {
+        // Fall back to the rate-limit reset timestamp.
+      }
+    }
+  }
+
+  const resetHeader = 'x-ratelimit-reset';
+  final reset =
+      int.tryParse(headers.value(resetHeader) ?? metadata[resetHeader] ?? '');
+  if (reset == null || reset <= 0) return Duration.zero;
+  // OpenRouter uses Unix milliseconds. Some gateways use Unix seconds.
+  final resetMs = reset < 100000000000 ? reset * 1000 : reset;
+  return Duration(milliseconds: resetMs - now.millisecondsSinceEpoch);
 }
 
 Object? _decodeJson(String body, String provider) {

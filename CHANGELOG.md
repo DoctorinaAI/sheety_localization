@@ -1,3 +1,8 @@
+## 0.8.1
+
+- **ADDED**: `localize --requests-per-minute` spaces model requests and retries. With a cap enabled, a bounded number of rows are translated at once so completed rows can be saved throughout a long run.
+- **FIX**: When an API returns HTTP 429 with `Retry-After` or `X-RateLimit-Reset`, the client waits before sending more requests to that provider. OpenRouter reset headers in the error body are honored too.
+
 ## 0.8.0
 
 - **ADDED**: `localize` supports Gemini, Claude and OpenRouter via `--provider`. OpenAI remains the default.

@@ -149,8 +149,11 @@ void main() {
     expect(classic, isNot(contains('reasoning')));
   });
 
-  test('retries a 500 and succeeds', () async {
+  test('a retry counts toward the request rate', () async {
+    final clock = Stopwatch()..start();
+    final arrival = <int>[];
     final server = await FakeOpenAI.start((request, attempt) async {
+      arrival.add(clock.elapsedMilliseconds);
       if (attempt == 1) {
         request.response.statusCode = 500;
         return;
@@ -161,12 +164,79 @@ void main() {
     });
     addTearDown(server.close);
 
-    final client = OpenAIClient(apiKey: 'sk-test', endpoint: server.endpoint);
+    final client = OpenAIClient(
+      apiKey: 'sk-test',
+      endpoint: server.endpoint,
+      requestsPerMinute: 60,
+    );
     final (:prompt, :schema) = request(['uk']);
     final response = await client(prompt: prompt, schema: schema);
 
     expect(response.label, 'greeting');
     expect(server.attempts, 2);
+    expect(arrival.last - arrival.first, greaterThanOrEqualTo(900));
+  });
+
+  test('paces concurrent requests with the configured rate', () async {
+    final clock = Stopwatch()..start();
+    final arrival = <int>[];
+    final server = await FakeOpenAI.start((request, _) {
+      arrival.add(clock.elapsedMilliseconds);
+      request.response.write(okBody({'uk': 'Привіт'}));
+    });
+    addTearDown(server.close);
+
+    final client = OpenAIClient(
+      apiKey: 'sk-test',
+      endpoint: server.endpoint,
+      requestsPerMinute: 600,
+    );
+    final (:prompt, :schema) = request(['uk']);
+    await Future.wait([
+      for (var i = 0; i < 3; i++) client(prompt: prompt, schema: schema),
+    ]);
+
+    expect(arrival, hasLength(3));
+    expect(arrival.last - arrival.first, greaterThanOrEqualTo(170));
+  });
+
+  test('a 429 reset in the body pauses retries and new requests', () async {
+    final clock = Stopwatch()..start();
+    final arrival = <int>[];
+    final retryLogged = Completer<void>();
+    $err = (_) {
+      if (!retryLogged.isCompleted) retryLogged.complete();
+    };
+    final server = await FakeOpenAI.start((request, attempt) {
+      arrival.add(clock.elapsedMilliseconds);
+      if (attempt == 1) {
+        final reset = DateTime.now().millisecondsSinceEpoch + 1100;
+        request.response
+          ..statusCode = 429
+          ..headers.set('retry-after', 'invalid date')
+          ..write(jsonEncode({
+            'error': {
+              'metadata': {
+                'headers': {'X-RateLimit-Reset': '$reset'},
+              },
+            },
+          }));
+        return;
+      }
+      request.response.write(okBody({'uk': 'Привіт'}));
+    });
+    addTearDown(server.close);
+
+    final client = OpenAIClient(apiKey: 'sk-test', endpoint: server.endpoint);
+    final (:prompt, :schema) = request(['uk']);
+    final first = client(prompt: prompt, schema: schema);
+    await retryLogged.future.timeout(const Duration(seconds: 5));
+    final second = client(prompt: prompt, schema: schema);
+    await Future.wait([first, second]);
+
+    expect(arrival, hasLength(3));
+    expect(arrival[1] - arrival.first, greaterThanOrEqualTo(1000));
+    expect(arrival[2] - arrival.first, greaterThanOrEqualTo(1000));
   });
 
   test('does not retry a 401', () async {
