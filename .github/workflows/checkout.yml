@@ -66,6 +66,7 @@ concurrency:
 # Pinned toolchains of the integration job: a new upstream release must not
 # change the result of a run. Bump them deliberately.
 env:
+  FLUTTER_VERSION: "3.47.9"
   NODE_VERSION: "22"
   PYTHON_VERSION: "3.12"
   MYPY_VERSION: "2.4.0"
@@ -183,9 +184,11 @@ jobs:
           fetch-depth: 1
 
       - name: 🐦 Setup Flutter
+        # The parity tests compare generated code with this SDK's gen-l10n.
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: 🧰 Setup Node.js
