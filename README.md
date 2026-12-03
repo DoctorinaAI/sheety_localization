@@ -33,7 +33,7 @@ The package ships two executables:
 | Executable | What it does |
 |---|---|
 | [`generate`](#quick-start) | Reads the sheet, validates every cell and writes the code for the configured targets |
-| [`localize`](#ai-powered-localization-localize) | Fills in missing translations in the sheet with the OpenAI API and writes them back |
+| [`localize`](#ai-powered-localization-localize) | Fills in missing translations with an AI model and writes them back to the sheet |
 
 Both read the same [sheet layout](#sheet-layout).
 
@@ -1009,7 +1009,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
-      - run: dart pub global activate sheety_localization 0.7.0-dev
+      - run: dart pub global activate sheety_localization 0.8.0
       - run: printf '%s' "$GOOGLE_SHEETS_KEY" > credentials.json
         env:
           GOOGLE_SHEETS_KEY: ${{ secrets.GOOGLE_SHEETS_KEY }}
@@ -1184,9 +1184,9 @@ From then on the manifest tracks ownership.
 
 ## AI-powered localization (`localize`)
 
-Besides generating code, Sheety Localization can translate missing cells in
-your Google Sheet with the OpenAI API and write them back. The service account
-needs **Editor** access.
+Sheety Localization translates missing cells with OpenAI, Gemini, Claude,
+OpenRouter or a custom Chat Completions API. The Google Sheets service account
+needs **Editor** access to write the translations.
 
 ### Basic command
 
@@ -1200,24 +1200,61 @@ dart pub global run sheety_localization:localize \
   --workers=6
 ```
 
+### Choose a provider
+
+| `--provider` | API | Default model |
+| --- | --- | --- |
+| `openai` | OpenAI Responses | `gpt-5-mini` |
+| `gemini` | Gemini Developer API | `gemini-3.8-flash` |
+| `claude` | Anthropic Messages | `claude-sonnet-4-6` |
+| `openrouter` | OpenRouter Chat Completions | Pass a model ID such as `google/gemini-3.8-flash` |
+| `chat-completions` | Custom OpenAI-compatible Chat Completions | Pass the model ID used by your server |
+
+Use a model that supports structured output with JSON Schema. OpenRouter
+routes requests only to providers supporting the requested parameters.
+
+```bash
+dart pub global run sheety_localization:localize \
+  --sheet="$SHEET_ID" --provider=gemini --token-file=gemini.key
+
+dart pub global run sheety_localization:localize \
+  --sheet="$SHEET_ID" --provider=claude --token-file=claude.key
+
+dart pub global run sheety_localization:localize \
+  --sheet="$SHEET_ID" --provider=openrouter --token-file=openrouter.key \
+  --model=google/gemini-3.8-flash
+
+dart pub global run sheety_localization:localize \
+  --sheet="$SHEET_ID" --endpoint=http://localhost:8000/v1/chat/completions \
+  --model=my-local-model
+```
+
+Passing `--endpoint` selects `chat-completions` by default. Supply the full
+HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
+`--token-file` or `--token` if the server uses Bearer authentication.
+
 ### Localize option definitions
 
 - `--credentials` (or `-c`):
   Path to your Service Account JSON file. Defaults to `credentials.json`.
 - `--sheet` (or `-s`) **(required)**:
   The Google Spreadsheet ID.
+- `--provider`:
+  Translation provider. Defaults to `openai`, or `chat-completions` with `--endpoint`.
+- `--endpoint`:
+  Full URL for a custom Chat Completions API.
 - `--token` (or `-t`):
-  OpenAI API key (e.g. `sk-...`).
+  API key for the selected provider. Optional for a custom endpoint.
 - `--token-file` (or `-f`):
-  Path to a file containing the OpenAI API key (alternative to `--token`).
+  Path to a file containing the API key (alternative to `--token`).
 - `--model` (or `-m`):
-  OpenAI model to use. Defaults to `gpt-5-mini`.
+  Model ID. Required for OpenRouter and custom Chat Completions.
 - `--batch` (or `-b`):
   Number of languages to translate per single API call. Defaults to `3`. Higher values are faster but may reduce quality for weaker models. Range: 1–20.
 - `--workers` (or `-w`):
   Number of concurrent API requests. Defaults to `6`, max `14`.
 - `--timeout`:
-  Hard timeout of a single OpenAI request, in seconds. Defaults to `120`, range 10–900. A request that the model never finishes is aborted instead of stalling a worker forever.
+  Hard timeout of a single model request, in seconds. Defaults to `120`, range 10–900. A request that the model never finishes is aborted instead of stalling a worker forever.
 - `--ignore` (or `-i`):
   Comma-separated list of **regular expressions** — not globs — matched against sheet titles; a sheet whose title matches any of them is skipped (e.g. `^help$,^backend,^temp-`). The match is unanchored, so `backend` also skips `backend-billing`; anchor with `^`/`$` when you want an exact title. A glob-looking `temp-*` means "temp followed by any number of dashes" and will not do what you expect.
 - `--prompt` (or `-p`):
@@ -1351,7 +1388,7 @@ docker build -t username/sheety:latest .
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -t username/sheety:latest \
-  -t username/sheety:0.7.0-dev \
+  -t username/sheety:0.8.0 \
   --push .
 ```
 
@@ -1363,7 +1400,7 @@ docker buildx build \
   `--check` in CI, so a sheet edit can never silently change a release.
 - **Never commit the service account key.** Inject it from a CI secret.
 - **Pin the generator version** (`dart pub add --dev sheety_localization` or
-  `dart pub global activate sheety_localization 0.7.0-dev`). The output is
+  `dart pub global activate sheety_localization 0.8.0`). The output is
   deterministic for a given version, but may change between versions.
 - **Keep non-localization tabs** (notes, glossaries) in the spreadsheet. They
   are skipped automatically, and you can list them in `ignore` to silence the

@@ -10,7 +10,7 @@ import 'package:sheety_localization/sheety_localization.dart';
 import 'package:sheety_localization/src/generate/source.dart'
     show SheetSourceException, readServiceAccountCredentials, redactCredentials;
 
-/// Localize Google Sheets with OpenAI API (ChatGPT)
+/// Translate missing cells in a Google Sheet.
 void main(List<String>? $arguments) => runZonedGuarded<void>(
       () async {
         // Get command line arguments
@@ -40,9 +40,18 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
         $log('Reading command line arguments...');
         final credentialsPath = excludeQuotes(args.option('credentials'));
         final sheetId = excludeQuotes(args.option('sheet'));
-        var openaiApiKey = excludeQuotes(args.option('token'));
-        final openaiApiKeyFile = excludeQuotes(args.option('token-file'));
-        final openaiModel = excludeQuotes(args.option('model'));
+        var apiKey = excludeQuotes(args.option('token'));
+        final apiKeyFile = excludeQuotes(args.option('token-file'));
+        final endpointOption = excludeQuotes(args.option('endpoint'));
+        final provider = args.option('provider') ??
+            (endpointOption == null ? 'openai' : 'chat-completions');
+        final model = excludeQuotes(args.option('model')) ??
+            switch (provider) {
+              'openai' => OpenAIClient.defaultModel,
+              'gemini' => GeminiClient.defaultModel,
+              'claude' => ClaudeClient.defaultModel,
+              _ => null,
+            };
         final promptPath = excludeQuotes(args.option('prompt'));
         final ignore = excludeQuotes(args.option('ignore'))
                 ?.split(',')
@@ -63,15 +72,18 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
           }
           final clamped = value.clamp(min, max);
           if (clamped != value)
-            $err('Warning: --$name=$value is out of range '
-                '[$min..$max], using $clamped');
+            $err(
+              'Warning: --$name=$value is out of range '
+              '[$min..$max], using $clamped',
+            );
           return clamped;
         }
 
         final workers = number('workers', 6, 1, 14);
         final batch = number('batch', 3, 1, 20);
-        final timeout = number('timeout', 120, 10, 900);
+        final timeout = Duration(seconds: number('timeout', 120, 10, 900));
         String? systemPrompt;
+        final Uri? endpoint;
 
         // Validate required arguments
         {
@@ -79,23 +91,32 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
             $err('Error: Missing required argument --sheet');
             io.exit(1);
           }
-          if (openaiApiKeyFile != null && openaiApiKeyFile.isNotEmpty) {
+          if (model == null || model.trim().isEmpty) {
+            $err('Error: --model is required for --provider=$provider');
+            io.exit(1);
+          }
+          if (endpointOption != null && provider != 'chat-completions') {
+            $err('Error: --endpoint is only supported with Chat Completions');
+            io.exit(1);
+          }
+          endpoint = provider == 'chat-completions'
+              ? _parseChatCompletionsEndpoint(endpointOption)
+              : null;
+          if (apiKeyFile != null && apiKeyFile.isNotEmpty) {
             try {
-              final file = io.File(openaiApiKeyFile);
+              final file = io.File(apiKeyFile);
               if (!file.existsSync()) {
-                $err(
-                  'Error: OpenAI API key file not found at $openaiApiKeyFile',
-                );
+                $err('Error: API key file not found at $apiKeyFile');
                 io.exit(1);
               }
-              openaiApiKey = (await file.readAsString()).trim();
+              apiKey = (await file.readAsString()).trim();
             } on Object catch (e) {
-              $err('Error: Invalid OpenAI API key file path: $e');
+              $err('Error: Could not read API key file: $e');
               io.exit(1);
             }
           }
-          if (openaiApiKey == null || openaiApiKey.isEmpty) {
-            $err('Error: Missing required argument --token');
+          if (provider != 'chat-completions' && (apiKey?.isEmpty ?? true)) {
+            $err('Error: --token or --token-file is required for $provider');
             io.exit(1);
           }
           if (credentialsPath == null || credentialsPath.isEmpty) {
@@ -114,6 +135,46 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
             systemPrompt = await io.File(promptPath).readAsString();
           }
         }
+
+        final token = apiKey ?? '';
+        final client = switch (provider) {
+          'openai' => OpenAIClient(
+              apiKey: token,
+              model: model,
+              workers: workers,
+              systemPrompt: systemPrompt,
+              timeout: timeout,
+            ),
+          'gemini' => GeminiClient(
+              apiKey: token,
+              model: model,
+              workers: workers,
+              systemPrompt: systemPrompt,
+              timeout: timeout,
+            ),
+          'claude' => ClaudeClient(
+              apiKey: token,
+              model: model,
+              workers: workers,
+              systemPrompt: systemPrompt,
+              timeout: timeout,
+            ),
+          'openrouter' => ChatCompletionsClient.openRouter(
+              apiKey: token,
+              model: model,
+              workers: workers,
+              systemPrompt: systemPrompt,
+              timeout: timeout,
+            ),
+          _ => ChatCompletionsClient(
+              apiKey: token,
+              endpoint: endpoint!,
+              model: model,
+              workers: workers,
+              systemPrompt: systemPrompt,
+              timeout: timeout,
+            ),
+        };
 
         // Create Google Sheets API client
         $log('Creating Google Sheets API client...');
@@ -140,15 +201,6 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
           io.exit(1);
         }
 
-        // Create OpenAI client
-        final client = OpenAIClient(
-          apiKey: openaiApiKey,
-          model: openaiModel ?? 'gpt-5-mini',
-          workers: workers,
-          systemPrompt: systemPrompt,
-          timeout: Duration(seconds: timeout),
-        );
-
         // Stay under the Google Sheets write quota (60 requests/min).
         final limiter = RateLimiter(maxRequestsPerMinute: 60);
 
@@ -157,10 +209,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
         try {
           for (final (:title, :values) in sheets) {
             $log('Processing sheet: $title');
-            final rows = extractEmptyCells(
-              title: title,
-              values: values,
-            );
+            final rows = extractEmptyCells(title: title, values: values);
             if (rows.isEmpty) continue;
 
             $log('Found ${rows.length} rows to localize in sheet: $title');
@@ -178,8 +227,10 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               );
             }
           }
-          $log('Localization completed successfully '
-              'for ${sheets.length} sheets.');
+          $log(
+            'Localization completed successfully '
+            'for ${sheets.length} sheets.',
+          );
         } finally {
           // Close the auth client so its token-refresh timer and keep-alive
           // sockets are released and the process can exit.
@@ -191,6 +242,21 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
         io.exit(1);
       },
     );
+
+Uri _parseChatCompletionsEndpoint(String? value) {
+  final uri = value == null ? null : Uri.tryParse(value);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasFragment) {
+    throw const FormatException(
+      '--endpoint must be a full HTTP(S) URL for Chat Completions '
+      'without embedded credentials or a fragment',
+    );
+  }
+  return uri;
+}
 
 /// Parse arguments
 ArgParser buildArgumentsParser() => ArgParser()
@@ -226,18 +292,23 @@ ArgParser buildArgumentsParser() => ArgParser()
     help: 'Google Spreadsheet ID',
   )
   ..addOption(
+    'provider',
+    allowed: ['openai', 'gemini', 'claude', 'openrouter', 'chat-completions'],
+    help: 'Translation provider. Defaults to OpenAI, or Chat Completions '
+        'when --endpoint is set.',
+  )
+  ..addOption(
+    'endpoint',
+    valueHelp: 'url',
+    help: 'Full URL for a custom OpenAI-compatible Chat Completions API.',
+  )
+  ..addOption(
     'token',
     abbr: 't',
-    aliases: const <String>[
-      'chatgpt',
-      'openai',
-      'api',
-      'apikey',
-      'api-key',
-    ],
+    aliases: const <String>['chatgpt', 'openai', 'api', 'apikey', 'api-key'],
     mandatory: false,
-    valueHelp: '<your-api-key>',
-    help: 'OpenAI API key (e.g. sk-...)',
+    valueHelp: 'api-key',
+    help: 'API key for the selected provider. Optional for a custom endpoint.',
   )
   ..addOption(
     'token-file',
@@ -251,8 +322,8 @@ ArgParser buildArgumentsParser() => ArgParser()
       'api-key-file',
     ],
     mandatory: false,
-    valueHelp: '<your-api-key>',
-    help: 'OpenAI API key (e.g. sk-...)',
+    valueHelp: 'path/to/api.key',
+    help: 'File containing the API key for the selected provider.',
   )
   ..addOption(
     'model',
@@ -265,10 +336,9 @@ ArgParser buildArgumentsParser() => ArgParser()
       'localize-model',
       'llm',
     ],
-    defaultsTo: 'gpt-5-mini',
     mandatory: false,
     valueHelp: 'model',
-    help: 'OpenAI model to use (e.g. gpt-5-mini)',
+    help: 'Model ID. Required for OpenRouter and custom Chat Completions.',
   )
   ..addOption(
     'ignore',
@@ -320,15 +390,11 @@ ArgParser buildArgumentsParser() => ArgParser()
   )
   ..addOption(
     'timeout',
-    aliases: const <String>[
-      'request-timeout',
-      'openai-timeout',
-      'deadline',
-    ],
+    aliases: const <String>['request-timeout', 'openai-timeout', 'deadline'],
     mandatory: false,
     defaultsTo: '120',
     valueHelp: 'seconds',
-    help: 'Hard timeout of a single OpenAI request, in seconds',
+    help: 'Hard timeout of a single model request, in seconds',
   )
   ..addOption(
     'workers',
@@ -340,19 +406,20 @@ ArgParser buildArgumentsParser() => ArgParser()
       'thread',
       'concurrency',
       'parallel',
-      'parallelism'
+      'parallelism',
     ],
     mandatory: false,
     defaultsTo: '6',
     valueHelp: 'number',
-    help: 'Number of concurrent OpenAI requests',
+    help: 'Number of concurrent model requests',
   );
 
 /// Help message for the command line arguments
 const String $help = '''
 Localization Generator
 
-This script uses the OpenAI API to localize the content of a Google Sheet.
+Translate missing cells with OpenAI, Gemini, Claude, OpenRouter or a custom
+OpenAI-compatible Chat Completions API.
 You need to provide the Google Spreadsheet ID and the path to the service account credentials JSON file.
 
 Usage: dart run bin/localize.dart [options]
@@ -360,9 +427,7 @@ Usage: dart run bin/localize.dart [options]
 
 /// Create Google Sheets API client
 Future<({SheetsApi api, AutoRefreshingAuthClient client})>
-    createSheetsApiClient(
-  String credentialsPath,
-) async {
+    createSheetsApiClient(String credentialsPath) async {
   $log('Credentials path: $credentialsPath');
   final credentialsFile = io.File(credentialsPath);
   if (!credentialsFile.existsSync()) {
@@ -388,8 +453,10 @@ Future<({SheetsApi api, AutoRefreshingAuthClient client})>
     ]);
     return (api: SheetsApi(client), client: client);
   } on Object catch (e) {
-    $err('Error creating Google Sheets API client: '
-        '${redactCredentials('$e', credentials.privateKey)}');
+    $err(
+      'Error creating Google Sheets API client: '
+      '${redactCredentials('$e', credentials.privateKey)}',
+    );
     io.exit(1);
   }
 }
