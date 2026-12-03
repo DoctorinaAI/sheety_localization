@@ -1,3 +1,9 @@
+## 0.8.0
+
+- **ADDED**: `localize` supports Gemini, Claude and OpenRouter via `--provider`. OpenAI remains the default.
+- **ADDED**: `--endpoint` accepts the full URL of an OpenAI-compatible Chat Completions server that supports structured outputs with JSON Schema.
+- **CHANGED**: The multi-target generator introduced in 0.7.0-dev is now available in a stable release. The migration notes below apply to upgrades from 0.6.x.
+
 ## 0.7.0-dev
 
 - **BREAKING**: `generate` no longer writes ARB files and no longer runs `flutter gen-l10n` — it parses the sheet itself and emits the code directly. Generation needs only the Dart SDK; CI no longer has to download Flutter.

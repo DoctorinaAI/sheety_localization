@@ -9,7 +9,7 @@ description: >
   Google Sheets, with ICU plural/select support, validation, and AI-assisted
   translation of missing cells.
 
-version: 0.7.0-dev
+version: 0.8.0
 
 homepage: https://github.com/DoctorinaAI/sheety_localization
 repository: https://github.com/DoctorinaAI/sheety_localization

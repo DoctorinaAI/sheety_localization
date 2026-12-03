@@ -149,7 +149,7 @@ String? _text(Object? cell) => switch (cell) {
       null => null,
     };
 
-/// Localize rows using the OpenAI API.
+/// Translate rows using the selected localization client.
 ///
 /// [rows] - The rows to localize.
 /// [client] - The client performing the requests.

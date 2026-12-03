@@ -1,4 +1,4 @@
-/// OpenAI transport for the localization pipeline.
+/// HTTP clients for the localization pipeline.
 library;
 
 import 'dart:async';
@@ -42,14 +42,21 @@ class LocalizationResponseException implements Exception {
   String toString() => 'LocalizationResponseException: $message';
 }
 
-/// Error raised when the OpenAI API itself fails (network, 429, 5xx, 4xx).
-class OpenAIApiException implements Exception {
+/// Error raised when a model provider's API fails.
+class LocalizationApiException implements Exception {
+  /// Model provider that reported the error.
+  final String provider;
+
   /// Creates an API-level failure with an optional HTTP [statusCode].
   ///
   /// [retryable] overrides the decision derived from [statusCode]; it is used
   /// for failures reported inside a delivered body, which carry no status.
-  const OpenAIApiException(this.message, {this.statusCode, bool? retryable})
-      : _retryable = retryable;
+  const LocalizationApiException(
+    this.provider,
+    this.message, {
+    this.statusCode,
+    bool? retryable,
+  }) : _retryable = retryable;
 
   /// Human-readable reason.
   final String message;
@@ -70,56 +77,78 @@ class OpenAIApiException implements Exception {
   }
 
   @override
+  String toString() => 'LocalizationApiException for $provider'
+      '${statusCode == null ? '' : ' ($statusCode)'}: $message';
+}
+
+/// Error raised when the OpenAI API itself fails.
+class OpenAIApiException extends LocalizationApiException {
+  /// Creates an OpenAI API failure with an optional HTTP status.
+  const OpenAIApiException(String message, {super.statusCode, super.retryable})
+      : super('OpenAI', message);
+
+  @override
   String toString() => 'OpenAIApiException'
       '${statusCode == null ? '' : ' ($statusCode)'}: $message';
 }
 
-/// OpenAI Responses API client with a concurrency semaphore, a per-request
-/// timeout and retries limited to transient failures.
-class OpenAIClient implements LocalizationClient {
-  /// Creates a client bound to an OpenAI [apiKey].
-  OpenAIClient({
+abstract class _HttpLocalizationClient implements LocalizationClient {
+  _HttpLocalizationClient({
     required this.apiKey,
-    this.model = 'gpt-5-mini',
+    required this.model,
+    required this.endpoint,
     this.workers = 6,
     this.retries = 3,
     this.systemPrompt,
     this.timeout = const Duration(seconds: 120),
-    Uri? endpoint,
-  })  : endpoint = endpoint ?? Uri.https('api.openai.com', '/v1/responses'),
-        _available = workers < 1 ? 1 : workers;
+  }) : _available = workers < 1 ? 1 : workers;
 
-  /// OpenAI API key.
+  /// API key for the provider. An empty key can be used for a local server.
   final String apiKey;
 
-  /// OpenAI model name, e.g. `gpt-5-mini`.
+  /// Model identifier.
   final String model;
 
-  /// Maximum number of concurrent in-flight requests.
+  /// Maximum number of concurrent requests.
   final int workers;
 
-  /// Attempts per request for *transient* failures only.
+  /// Attempts per request for transient failures.
   final int retries;
 
-  /// Optional system prompt (`instructions` of the Responses API).
+  /// Optional instructions sent as a system prompt.
   final String? systemPrompt;
 
-  /// Hard wall-clock limit of a single request.
-  ///
-  /// Without it a request that the model never finishes (the "stuck on a rare
-  /// language" case) hangs a worker forever and stalls the whole run.
+  /// Hard wall-clock limit for one request attempt.
   final Duration timeout;
 
-  /// Responses API endpoint. Overridable for tests.
+  /// Full API endpoint.
   final Uri endpoint;
 
-  /// Counting semaphore limiting the number of concurrent in-flight
-  /// OpenAI requests to [workers].
+  String get _provider;
+
+  Map<String, String> get _headers => {
+        if (apiKey.isNotEmpty) 'Authorization': 'Bearer $apiKey',
+      };
+
+  Map<String, Object?> _requestBody(String prompt, Map<String, Object?> schema);
+
+  LocalizationResponse _parseResponse(Object? json);
+
+  LocalizationApiException _apiError(
+    String message, {
+    int? statusCode,
+    bool? retryable,
+  }) =>
+      LocalizationApiException(
+        _provider,
+        message,
+        statusCode: statusCode,
+        retryable: retryable,
+      );
+
   int _available;
   final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
 
-  /// Acquire a slot before performing a request, waiting if [workers] requests
-  /// are already in flight.
   Future<void> _acquire() {
     if (_available > 0) {
       _available--;
@@ -130,7 +159,6 @@ class OpenAIClient implements LocalizationClient {
     return completer.future;
   }
 
-  /// Release a slot, waking the next waiter if any.
   void _release() {
     if (_waiters.isNotEmpty) {
       _waiters.removeFirst().complete();
@@ -138,6 +166,104 @@ class OpenAIClient implements LocalizationClient {
       _available++;
     }
   }
+
+  String _redactKey(String message) =>
+      apiKey.isEmpty ? message : message.replaceAll(apiKey, '[redacted]');
+
+  Future<LocalizationResponse> _post(
+    io.HttpClient client,
+    Map<String, Object?> body,
+  ) async {
+    final request = await client.postUrl(endpoint)
+      ..followRedirects = false
+      ..headers.contentType = io.ContentType.json;
+    _headers.forEach(request.headers.set);
+    request.add(utf8.encode(jsonEncode(body)));
+    final response = await request.close();
+    final responseBody = await utf8.decoder.bind(response).join();
+    if (response.statusCode != io.HttpStatus.ok) {
+      throw _apiError(
+        _redactKey(responseBody),
+        statusCode: response.statusCode,
+      );
+    }
+    final json = _decodeJson(responseBody, _provider);
+    if (json case {'error': final Object error}) {
+      throw _apiError(_redactKey(error.toString()), retryable: false);
+    }
+    return _parseResponse(json);
+  }
+
+  Future<LocalizationResponse> _attempt(Map<String, Object?> body) async {
+    final client = io.HttpClient()..connectionTimeout = timeout;
+    try {
+      return await _post(client, body).timeout(
+        timeout,
+        onTimeout: () =>
+            throw _apiError('Request timed out after ${timeout.inSeconds}s'),
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  @override
+  Future<LocalizationResponse> call({
+    required String prompt,
+    required Map<String, Object?> schema,
+  }) async {
+    await _acquire();
+    try {
+      final body = _requestBody(prompt, schema);
+      for (var attempt = 1;; attempt++) {
+        try {
+          return await _attempt(body);
+        } on LocalizationResponseException {
+          // The caller splits an unusable response into shorter requests.
+          rethrow;
+        } on Object catch (e) {
+          final retryable = e is! LocalizationApiException || e.isRetryable;
+          if (!retryable || attempt >= retries) rethrow;
+          $err('$_provider API call failed (attempt $attempt/$retries): $e');
+          await Future<void>.delayed(
+            Duration(milliseconds: 500 * (1 << (attempt - 1))),
+          );
+        }
+      }
+    } finally {
+      _release();
+    }
+  }
+}
+
+/// OpenAI Responses API client.
+class OpenAIClient extends _HttpLocalizationClient {
+  /// Creates a client bound to an OpenAI API key.
+  OpenAIClient({
+    required super.apiKey,
+    super.model = defaultModel,
+    super.workers,
+    super.retries,
+    super.systemPrompt,
+    super.timeout,
+    Uri? endpoint,
+  }) : super(
+          endpoint: endpoint ?? Uri.https('api.openai.com', '/v1/responses'),
+        );
+
+  /// OpenAI model used by default.
+  static const defaultModel = 'gpt-5-mini';
+
+  @override
+  String get _provider => 'OpenAI';
+
+  @override
+  OpenAIApiException _apiError(
+    String message, {
+    int? statusCode,
+    bool? retryable,
+  }) =>
+      OpenAIApiException(message, statusCode: statusCode, retryable: retryable);
 
   /// Whether [model] is a reasoning model (the `gpt-5` and `o*` families).
   ///
@@ -163,7 +289,7 @@ class OpenAIClient implements LocalizationClient {
   static int languagesOf(Map<String, Object?> schema) {
     if (schema
         case {
-          'properties': {'localization': {'required': List<Object?> required}}
+          'properties': {'localization': {'required': List<Object?> required}},
         }) return required.length.clamp(1, 32);
     return 1;
   }
@@ -187,92 +313,70 @@ class OpenAIClient implements LocalizationClient {
   static int maxOutputTokensFor(
     Map<String, Object?> schema, {
     String model = 'gpt-5-mini',
-  }) {
-    final languages = languagesOf(schema);
-    final reserve = isReasoningModel(model) ? _reasoningReserve : 0;
-    return (1024 + reserve + 768 * languages).clamp(1024, 32768);
-  }
-
-  Future<LocalizationResponse> _request({
-    required io.HttpClient client,
-    required String prompt,
-    required Map<String, Object?> schema,
-  }) async {
-    final request = await client.postUrl(endpoint)
-      ..headers.set('Content-Type', 'application/json')
-      ..headers.set('Authorization', 'Bearer $apiKey');
-    final body = jsonEncode({
-      'model': model, // e.g. "gpt-5-mini"
-
-      // System prompt goes into `instructions` for Responses API
-      if (systemPrompt != null) 'instructions': systemPrompt,
-
-      // User prompt goes into `input` with explicit content typing
-      'input': [
-        {
-          'role': 'user',
-          'content': [
-            {
-              'type': 'input_text',
-              'text': prompt,
-            }
-          ]
-        }
-      ],
-
-      // Specify structured output at the TOP-LEVEL under "text.format"
-      'text': {
-        'format': {
-          'name': 'i18n_payload',
-          'strict': true,
-          'type': 'json_schema',
-          'schema': schema
-        }
-      },
-
-      // Deterministic outputs for pipeline stability.
-      // Reasoning models (gpt-5, o*) reject the sampling parameters outright
-      // with `400 Unsupported parameter`, so they get an effort hint instead.
-      if (isReasoningModel(model))
-        'reasoning': {'effort': 'low'}
-      else ...{
-        'temperature': 0,
-        'top_p': 1,
-      },
-
-      // Token budget scaled by the number of requested languages
-      'max_output_tokens': maxOutputTokensFor(schema, model: model),
-    });
-    request.add(utf8.encode(body));
-    final response = await request.close();
-    final responseBody = await response.transform(utf8.decoder).join();
-    if (response.statusCode != 200)
-      throw OpenAIApiException(
-        responseBody,
-        statusCode: response.statusCode,
+  }) =>
+      _outputTokenBudget(
+        schema,
+        reserve: isReasoningModel(model) ? _reasoningReserve : 0,
       );
-    return parseResponseBody(responseBody);
-  }
+
+  @override
+  Map<String, Object?> _requestBody(
+    String prompt,
+    Map<String, Object?> schema,
+  ) =>
+      {
+        'model': model, // e.g. "gpt-5-mini"
+        // System prompt goes into `instructions` for Responses API
+        if (systemPrompt != null) 'instructions': systemPrompt,
+
+        // User prompt goes into `input` with explicit content typing
+        'input': [
+          {
+            'role': 'user',
+            'content': [
+              {'type': 'input_text', 'text': prompt},
+            ],
+          },
+        ],
+
+        // Specify structured output at the TOP-LEVEL under "text.format"
+        'text': {
+          'format': {
+            'name': 'i18n_payload',
+            'strict': true,
+            'type': 'json_schema',
+            'schema': schema,
+          },
+        },
+
+        // Deterministic outputs for pipeline stability.
+        // Reasoning models (gpt-5, o*) reject the sampling parameters outright
+        // with `400 Unsupported parameter`, so they get an effort hint instead.
+        if (isReasoningModel(model))
+          'reasoning': {'effort': 'low'}
+        else ...{
+          'temperature': 0,
+          'top_p': 1,
+        },
+
+        // Token budget scaled by the number of requested languages
+        'max_output_tokens': maxOutputTokensFor(schema, model: model),
+      };
 
   /// Parses the raw body of an OpenAI Responses API answer.
-  ///
-  /// Throws [LocalizationResponseException] for anything unusable, so the
-  /// caller can fall back to single-language requests instead of hammering the
-  /// API with an identical prompt.
   static LocalizationResponse parseResponseBody(String responseBody) {
-    Object? json;
-    try {
-      json = jsonDecode(responseBody);
-    } on FormatException catch (e) {
-      throw LocalizationResponseException('Malformed JSON from OpenAI: $e');
-    }
-
-    // An error inside a delivered body is a decision of the API about this very
-    // prompt (content filter, failed run) — re-sending it verbatim would only
-    // reproduce it, so it is not treated as a transient failure.
-    if (json case {'error': Map<String, Object?> error})
+    final json = _decodeJson(responseBody, 'OpenAI');
+    if (json case {'error': final Object error}) {
       throw OpenAIApiException(error.toString(), retryable: false);
+    }
+    return _parseOpenAIResponse(json);
+  }
 
+  @override
+  LocalizationResponse _parseResponse(Object? json) =>
+      _parseOpenAIResponse(json);
+
+  static LocalizationResponse _parseOpenAIResponse(Object? json) {
     // The model hit the token ceiling / was cut off: the payload is truncated
     // garbage, retrying the same prompt would truncate again.
     if (json case {'status': 'incomplete'}) {
@@ -300,22 +404,7 @@ class OpenAIClient implements LocalizationClient {
                 'Model refused to answer: $refusal',
               );
             if (part case {'type': 'output_text', 'text': String text}) {
-              Object? payload;
-              try {
-                payload = jsonDecode(text);
-              } on FormatException catch (e) {
-                throw LocalizationResponseException(
-                  'Model returned invalid JSON payload: $e',
-                );
-              }
-              if (payload
-                  case {
-                    'label': String label,
-                    'localization': Map<String, Object?> localization,
-                  }) return (label: label, localization: localization);
-              throw const LocalizationResponseException(
-                'Invalid JSON structure in OpenAI response',
-              );
+              return _decodePayload(text, 'OpenAI');
             }
           }
         }
@@ -325,53 +414,301 @@ class OpenAIClient implements LocalizationClient {
       'Invalid response format from OpenAI API',
     );
   }
+}
+
+/// OpenAI-compatible Chat Completions client.
+class ChatCompletionsClient extends _HttpLocalizationClient {
+  /// Creates a client for a custom endpoint. A local server may omit [apiKey].
+  ChatCompletionsClient({
+    super.apiKey = '',
+    required super.model,
+    required super.endpoint,
+    super.workers,
+    super.retries,
+    super.systemPrompt,
+    super.timeout,
+  }) : _openRouter = false;
+
+  /// Creates a client using OpenRouter's Chat Completions API.
+  ChatCompletionsClient.openRouter({
+    required super.apiKey,
+    required super.model,
+    super.workers,
+    super.retries,
+    super.systemPrompt,
+    super.timeout,
+    Uri? endpoint,
+  })  : _openRouter = true,
+        super(
+          endpoint: endpoint ??
+              Uri.https('openrouter.ai', '/api/v1/chat/completions'),
+        );
+
+  final bool _openRouter;
 
   @override
-  Future<LocalizationResponse> call({
-    required String prompt,
-    required Map<String, Object?> schema,
-  }) async {
-    // Throttle to at most [workers] concurrent in-flight requests.
-    await _acquire();
-    try {
-      // Everything that can throw lives under the semaphore's `finally`, so a
-      // slot can never leak — a leaked slot would eventually starve every
-      // worker and hang the run with no output at all.
-      final client = io.HttpClient()..connectionTimeout = timeout;
-      try {
-        for (var attempt = 1;; attempt++) {
-          try {
-            return await _request(
-              client: client,
-              prompt: prompt,
-              schema: schema,
-            ).timeout(
-              timeout,
-              onTimeout: () => throw OpenAIApiException(
-                'Request timed out after ${timeout.inSeconds}s',
+  String get _provider => _openRouter ? 'OpenRouter' : 'Chat Completions';
+
+  @override
+  Map<String, Object?> _requestBody(
+    String prompt,
+    Map<String, Object?> schema,
+  ) =>
+      {
+        'model': model,
+        'messages': [
+          if (systemPrompt != null) {'role': 'system', 'content': systemPrompt},
+          {'role': 'user', 'content': prompt},
+        ],
+        'response_format': {
+          'type': 'json_schema',
+          'json_schema': {
+            'name': 'i18n_payload',
+            'strict': true,
+            'schema': _withoutMinLength(schema),
+          },
+        },
+        if (_openRouter) 'provider': {'require_parameters': true},
+      };
+
+  @override
+  LocalizationResponse _parseResponse(Object? json) {
+    if (json case {'choices': [final Map<String, Object?> choice, ...]}) {
+      if (choice case {'message': {'refusal': String refusal}}
+          when refusal.isNotEmpty) {
+        throw LocalizationResponseException(
+          'Model refused to answer: $refusal',
+        );
+      }
+      _checkFinishReason(choice['finish_reason'], const {'stop'}, _provider);
+      if (choice case {'message': {'content': String text}}) {
+        return _decodePayload(text, _provider);
+      }
+    }
+    throw LocalizationResponseException(
+      'Invalid response format from $_provider',
+    );
+  }
+}
+
+/// Google Gemini API client.
+class GeminiClient extends _HttpLocalizationClient {
+  /// Creates a client for the Gemini Developer API.
+  GeminiClient({
+    required super.apiKey,
+    super.model = defaultModel,
+    super.workers,
+    super.retries,
+    super.systemPrompt,
+    super.timeout,
+    Uri? endpoint,
+  }) : super(
+          endpoint: endpoint ??
+              Uri(
+                scheme: 'https',
+                host: 'generativelanguage.googleapis.com',
+                pathSegments: [
+                  'v1beta',
+                  'models',
+                  '${model.replaceFirst(RegExp(r'^models/'), '')}'
+                      ':generateContent',
+                ],
               ),
-            );
-          } on LocalizationResponseException {
-            // Unusable payload: never retried here — the caller splits the
-            // batch into single languages, a *different*, shorter prompt.
-            rethrow;
-          } on Object catch (e) {
-            final retryable = e is! OpenAIApiException || e.isRetryable;
-            if (!retryable || attempt >= retries) rethrow;
-            $err('OpenAI API call failed (attempt $attempt/$retries): $e');
-            await Future<void>.delayed(
-              Duration(milliseconds: 500 * (1 << (attempt - 1))),
-            );
+        );
+
+  /// Gemini model used by default.
+  static const defaultModel = 'gemini-3.8-flash';
+
+  @override
+  String get _provider => 'Gemini';
+
+  @override
+  Map<String, String> get _headers => {'x-goog-api-key': apiKey};
+
+  @override
+  Map<String, Object?> _requestBody(
+    String prompt,
+    Map<String, Object?> schema,
+  ) =>
+      {
+        if (systemPrompt != null)
+          'systemInstruction': {
+            'parts': [
+              {'text': systemPrompt},
+            ],
+          },
+        'contents': [
+          {
+            'role': 'user',
+            'parts': [
+              {'text': prompt},
+            ],
+          },
+        ],
+        'generationConfig': {
+          'responseMimeType': 'application/json',
+          'responseJsonSchema': _withoutMinLength(schema),
+          // Gemini's limit includes thinking tokens on reasoning models.
+          'maxOutputTokens': _outputTokenBudget(schema, reserve: 8192),
+        },
+      };
+
+  @override
+  LocalizationResponse _parseResponse(Object? json) {
+    if (json case {'promptFeedback': {'blockReason': String reason}}) {
+      throw LocalizationResponseException(
+        'Gemini blocked the prompt ($reason)',
+      );
+    }
+    if (json case {'candidates': [final Map<String, Object?> candidate, ...]}) {
+      _checkFinishReason(candidate['finishReason'], const {'STOP'}, _provider);
+      if (candidate case {'content': {'parts': List<Object?> parts}}) {
+        final text = StringBuffer();
+        for (final part in parts) {
+          if (part case {'text': String value}
+              when part is Map<String, Object?> && part['thought'] != true) {
+            text.write(value);
           }
         }
-      } finally {
-        // Closing an already-aborted client must not mask the real error.
-        try {
-          client.close(force: true);
-        } on Object catch (_) {}
+        return _decodePayload(text.toString(), _provider);
       }
-    } finally {
-      _release();
     }
+    throw const LocalizationResponseException(
+      'Invalid response format from Gemini',
+    );
   }
+}
+
+/// Anthropic Messages API client for Claude.
+class ClaudeClient extends _HttpLocalizationClient {
+  /// Creates a client for the Claude API.
+  ClaudeClient({
+    required super.apiKey,
+    super.model = defaultModel,
+    super.workers,
+    super.retries,
+    super.systemPrompt,
+    super.timeout,
+    Uri? endpoint,
+  }) : super(
+          endpoint: endpoint ?? Uri.https('api.anthropic.com', '/v1/messages'),
+        );
+
+  /// Claude model used by default.
+  static const defaultModel = 'claude-sonnet-4-6';
+
+  @override
+  String get _provider => 'Claude';
+
+  @override
+  Map<String, String> get _headers => {
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      };
+
+  @override
+  Map<String, Object?> _requestBody(
+    String prompt,
+    Map<String, Object?> schema,
+  ) =>
+      {
+        'model': model,
+        if (systemPrompt != null) 'system': systemPrompt,
+        'messages': [
+          {'role': 'user', 'content': prompt},
+        ],
+        'max_tokens': _outputTokenBudget(schema),
+        'output_config': {
+          'format': {
+            'type': 'json_schema',
+            'schema': _withoutMinLength(schema)
+          },
+        },
+      };
+
+  @override
+  LocalizationResponse _parseResponse(Object? json) {
+    if (json case final Map<String, Object?> message) {
+      _checkFinishReason(
+          message['stop_reason'],
+          const {
+            'end_turn',
+            'stop_sequence',
+          },
+          _provider);
+      if (message case {'content': List<Object?> content}) {
+        final text = StringBuffer();
+        for (final block in content) {
+          if (block case {'type': 'text', 'text': String value}) {
+            text.write(value);
+          }
+        }
+        return _decodePayload(text.toString(), _provider);
+      }
+    }
+    throw const LocalizationResponseException(
+      'Invalid response format from Claude',
+    );
+  }
+}
+
+int _outputTokenBudget(Map<String, Object?> schema, {int reserve = 0}) {
+  final languages = OpenAIClient.languagesOf(schema);
+  return (1024 + reserve + 768 * languages).clamp(1, 32768);
+}
+
+// Gemini and Claude don't enforce minLength (Claude rejects it outright).
+// The prompt still asks for non-empty texts, and the pipeline checks them.
+Map<String, Object?> _withoutMinLength(Map<String, Object?> schema) {
+  final result = Map.of(schema)..remove('minLength');
+  if (schema['properties'] case final Map<String, Object?> properties) {
+    result['properties'] = properties.map(
+      (key, value) => MapEntry(
+        key,
+        value is Map<String, Object?> ? _withoutMinLength(value) : value,
+      ),
+    );
+  }
+  return result;
+}
+
+void _checkFinishReason(
+  Object? reason,
+  Set<String> successful,
+  String provider,
+) {
+  if (reason is String && !successful.contains(reason)) {
+    throw LocalizationResponseException(
+      'Incomplete response from $provider (reason: $reason)',
+    );
+  }
+}
+
+Object? _decodeJson(String body, String provider) {
+  try {
+    return jsonDecode(body);
+  } on FormatException catch (e) {
+    throw LocalizationResponseException('Malformed JSON from $provider: $e');
+  }
+}
+
+LocalizationResponse _decodePayload(String text, String provider) {
+  final Object? payload;
+  try {
+    payload = jsonDecode(text);
+  } on FormatException catch (e) {
+    throw LocalizationResponseException(
+      'Model returned invalid JSON payload: $e',
+    );
+  }
+  if (payload
+      case {
+        'label': String label,
+        'localization': Map<String, Object?> localization,
+      }) {
+    return (label: label, localization: localization);
+  }
+  throw LocalizationResponseException(
+    'Invalid JSON structure in $provider response',
+  );
 }
