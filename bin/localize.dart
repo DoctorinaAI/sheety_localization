@@ -81,6 +81,13 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
 
         final workers = number('workers', 6, 1, 14);
         final batch = number('batch', 3, 1, 20);
+        final requestsPerMinute = int.tryParse(
+            excludeQuotes(args.option('requests-per-minute')) ?? '0');
+        if (requestsPerMinute == null || requestsPerMinute < 0) {
+          throw const FormatException(
+            '--requests-per-minute must be a non-negative integer',
+          );
+        }
         final timeout = Duration(seconds: number('timeout', 120, 10, 900));
         String? systemPrompt;
         final Uri? endpoint;
@@ -142,6 +149,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               apiKey: token,
               model: model,
               workers: workers,
+              requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
@@ -149,6 +157,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               apiKey: token,
               model: model,
               workers: workers,
+              requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
@@ -156,6 +165,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               apiKey: token,
               model: model,
               workers: workers,
+              requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
@@ -163,6 +173,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               apiKey: token,
               model: model,
               workers: workers,
+              requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
@@ -171,6 +182,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               endpoint: endpoint!,
               model: model,
               workers: workers,
+              requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
@@ -217,6 +229,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               rows: rows,
               client: client,
               cellsPerBatch: batch,
+              concurrentRows: requestsPerMinute > 0 ? workers : null,
             )) {
               if (row.isEmpty) continue;
               await updateRow(
@@ -395,6 +408,13 @@ ArgParser buildArgumentsParser() => ArgParser()
     defaultsTo: '120',
     valueHelp: 'seconds',
     help: 'Hard timeout of a single model request, in seconds',
+  )
+  ..addOption(
+    'requests-per-minute',
+    defaultsTo: '0',
+    valueHelp: 'number',
+    help: 'Maximum model requests per minute, including retries. '
+        'Use 0 for no fixed limit.',
   )
   ..addOption(
     'workers',

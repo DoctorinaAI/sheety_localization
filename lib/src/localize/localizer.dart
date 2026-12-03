@@ -155,8 +155,8 @@ String? _text(Object? cell) => switch (cell) {
 /// [client] - The client performing the requests.
 /// [cellsPerBatch] - How many languages go into a single request.
 ///
-/// Every row is dispatched concurrently; the client's semaphore caps the
-/// number of simultaneous requests. A row is emitted as soon as it is done —
+/// [concurrentRows] limits the number of rows in progress. By default, every
+/// row is dispatched concurrently. A row is emitted as soon as it is done —
 /// including partially localized rows, so that the languages that *did* work
 /// are still written to the sheet.
 ///
@@ -169,6 +169,7 @@ Stream<LocalizeRow> localizeRows({
   required List<LocalizeRow> rows,
   required LocalizationClient client,
   int cellsPerBatch = 3,
+  int? concurrentRows,
 }) {
   /// Translate [languages] of [row] in one request.
   /// Returns the languages that could not be localized.
@@ -243,22 +244,24 @@ Stream<LocalizeRow> localizeRows({
     }
   }
 
-  // Dispatch every row concurrently and emit each one as soon as it finishes.
   if (rows.isEmpty) return const Stream<LocalizeRow>.empty();
   final controller = StreamController<LocalizeRow>();
-  var pending = rows.length;
-  for (final row in rows) {
-    Future<void>(() async {
+  final workers = (concurrentRows ?? rows.length).clamp(1, rows.length);
+  var next = 0;
+  Future<void> processRows() async {
+    while (next < rows.length) {
+      final row = rows[next++];
       try {
         await localizeOne(row);
         if (row.hasLocalizedCells) controller.add(row);
       } on Object catch (e) {
         $err('Error localizing row "${row.label}": $e');
-      } finally {
-        pending--;
-        if (pending == 0) controller.close().ignore();
       }
-    });
+    }
   }
+
+  Future.wait<void>([
+    for (var i = 0; i < workers; i++) Future<void>(processRows),
+  ]).whenComplete(controller.close).ignore();
   return controller.stream;
 }

@@ -64,6 +64,39 @@ void main() {
   });
 
   group('localizeRows', () {
+    test('emits completed rows while later translations are still pending',
+        () async {
+      final blocker = Completer<Map<String, String>>();
+      final client = FakeClient((languages) =>
+          languages.single == 'de' ? blocker.future : translateAll(languages));
+      final first = rowWith(['uk', 'fr']);
+      final second = rowWith(['de']);
+      final receivedFirst = Completer<void>();
+      final emitted = <LocalizeRow>[];
+      final subscription = localizeRows(
+        rows: [first, second],
+        client: client,
+        cellsPerBatch: 1,
+        concurrentRows: 1,
+      ).listen((row) {
+        emitted.add(row);
+        if (row == first) receivedFirst.complete();
+      });
+      final done = subscription.asFuture<void>();
+      try {
+        await receivedFirst.future.timeout(const Duration(seconds: 5));
+        expect(emitted, [same(first)]);
+        expect(client.calls.take(2), [
+          ['uk'],
+          ['fr'],
+        ]);
+      } finally {
+        blocker.complete({'de': 'Hallo'});
+        await done;
+      }
+      expect(emitted, [same(first), same(second)]);
+    });
+
     test('emits the row and fills every cell on success', () async {
       final client = FakeClient(translateAll);
       final row = rowWith(['uk', 'ru', 'de']);

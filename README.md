@@ -1009,7 +1009,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
-      - run: dart pub global activate sheety_localization 0.8.0
+      - run: dart pub global activate sheety_localization 0.8.1
       - run: printf '%s' "$GOOGLE_SHEETS_KEY" > credentials.json
         env:
           GOOGLE_SHEETS_KEY: ${{ secrets.GOOGLE_SHEETS_KEY }}
@@ -1253,6 +1253,10 @@ HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
   Number of languages to translate per single API call. Defaults to `3`. Higher values are faster but may reduce quality for weaker models. Range: 1–20.
 - `--workers` (or `-w`):
   Number of concurrent API requests. Defaults to `6`, max `14`.
+- `--requests-per-minute`:
+  Maximum request starts per minute, including retries. Defaults to `0`
+  for no fixed limit. With a limit set, at most `--workers` rows are in
+  progress so completed rows can be saved throughout a long run.
 - `--timeout`:
   Hard timeout of a single model request, in seconds. Defaults to `120`, range 10–900. A request that the model never finishes is aborted instead of stalling a worker forever.
 - `--ignore` (or `-i`):
@@ -1388,7 +1392,7 @@ docker build -t username/sheety:latest .
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -t username/sheety:latest \
-  -t username/sheety:0.8.0 \
+  -t username/sheety:0.8.1 \
   --push .
 ```
 
@@ -1400,7 +1404,7 @@ docker buildx build \
   `--check` in CI, so a sheet edit can never silently change a release.
 - **Never commit the service account key.** Inject it from a CI secret.
 - **Pin the generator version** (`dart pub add --dev sheety_localization` or
-  `dart pub global activate sheety_localization 0.8.0`). The output is
+  `dart pub global activate sheety_localization 0.8.1`). The output is
   deterministic for a given version, but may change between versions.
 - **Keep non-localization tabs** (notes, glossaries) in the spreadsheet. They
   are skipped automatically, and you can list them in `ignore` to silence the
