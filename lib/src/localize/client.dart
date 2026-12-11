@@ -6,6 +6,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io' as io;
 
+import 'localization_run.dart';
 import 'utils.dart';
 
 /// Structured payload returned by the model for a single localization request.
@@ -49,25 +50,39 @@ class LocalizationApiException implements Exception {
 
   /// Creates an API-level failure with an optional HTTP [statusCode].
   ///
-  /// [retryable] overrides the decision derived from [statusCode]; it is used
-  /// for failures reported inside a delivered body, which carry no status.
+  /// [retryable] and [fatal] override the decisions derived from [statusCode]
+  /// when the provider supplies a more specific error in the response body.
   const LocalizationApiException(
     this.provider,
     this.message, {
     this.statusCode,
     bool? retryable,
-  }) : _retryable = retryable;
+    bool? fatal,
+  })  : _retryable = retryable,
+        _fatal = fatal;
 
   /// Human-readable reason.
   final String message;
 
-  /// HTTP status code, when the failure happened after a response was received.
+  /// HTTP status code, including an equivalent code in a successful response.
   final int? statusCode;
 
   final bool? _retryable;
+  final bool? _fatal;
+
+  /// Whether this failure applies to the whole run with the current provider
+  /// configuration. Some failures affect only the text in one request.
+  bool get isFatal =>
+      _fatal ??
+      (_retryable != true &&
+          switch (statusCode) {
+            401 || 402 || 403 || 404 || 405 || 410 || 415 => true,
+            _ => false,
+          });
 
   /// Whether retrying the very same request can plausibly succeed.
   bool get isRetryable {
+    if (isFatal) return false;
     final override = _retryable;
     if (override != null) return override;
     final code = statusCode;
@@ -84,8 +99,12 @@ class LocalizationApiException implements Exception {
 /// Error raised when the OpenAI API itself fails.
 class OpenAIApiException extends LocalizationApiException {
   /// Creates an OpenAI API failure with an optional HTTP status.
-  const OpenAIApiException(String message, {super.statusCode, super.retryable})
-      : super('OpenAI', message);
+  const OpenAIApiException(
+    String message, {
+    super.statusCode,
+    super.retryable,
+    super.fatal,
+  }) : super('OpenAI', message);
 
   @override
   String toString() => 'OpenAIApiException'
@@ -142,12 +161,14 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     String message, {
     int? statusCode,
     bool? retryable,
+    bool? fatal,
   }) =>
       LocalizationApiException(
         _provider,
         message,
         statusCode: statusCode,
         retryable: retryable,
+        fatal: fatal,
       );
 
   int _available;
@@ -177,22 +198,24 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
   String _redactKey(String message) =>
       apiKey.isEmpty ? message : message.replaceAll(apiKey, '[redacted]');
 
-  Future<void> _waitForRequestSlot() async {
+  Future<void> _waitForRequestSlot(LocalizationRun? run) async {
     while (true) {
+      run?.throwIfStopped();
       final now = _clock.elapsedMicroseconds;
       final wait = _nextRequestAt - now;
       if (wait <= 0) {
         _nextRequestAt = now + _requestSpacing;
         return;
       }
-      await Future<void>.delayed(Duration(microseconds: wait));
+      final delay = Duration(microseconds: wait);
+      await (run?.delay(delay) ?? Future<void>.delayed(delay));
     }
   }
 
-  void _pauseOnRateLimit(io.HttpHeaders headers, String body) {
-    final delay = _rateLimitDelay(headers, body);
+  void _pauseOnRateLimit(io.HttpHeaders headers, Object? error) {
+    final delay = _rateLimitDelay(headers, error);
     if (delay <= Duration.zero) return;
-    // A 429 applies to the provider queue, including workers with new work.
+    // The pause applies to the provider queue, including workers with new work.
     final resumeAt = _clock.elapsedMicroseconds + delay.inMicroseconds;
     if (resumeAt > _nextRequestAt) _nextRequestAt = resumeAt;
   }
@@ -207,25 +230,35 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     _headers.forEach(request.headers.set);
     request.add(utf8.encode(jsonEncode(body)));
     final response = await request.close();
-    final responseBody = await utf8.decoder.bind(response).join();
-    if (response.statusCode == io.HttpStatus.tooManyRequests) {
-      _pauseOnRateLimit(response.headers, responseBody);
-    }
-    if (response.statusCode != io.HttpStatus.ok) {
-      throw _apiError(
-        _redactKey(responseBody),
-        statusCode: response.statusCode,
+    final ok = response.statusCode == io.HttpStatus.ok;
+    final decoder = ok ? utf8.decoder : const Utf8Decoder(allowMalformed: true);
+    final responseBody = await decoder.bind(response).join();
+    final json = ok
+        ? _decodeJson(responseBody, _provider)
+        : _tryDecodeJson(responseBody);
+    final error = _responseError(json);
+    if (!ok || error != null) {
+      final failure = _ProviderFailure(error, ok ? null : response.statusCode);
+      final exception = _apiError(
+        _redactKey(ok ? error.toString() : responseBody),
+        statusCode: failure.statusCode,
+        retryable: failure.retryable,
+        fatal: failure.kind?.fatal,
       );
-    }
-    final json = _decodeJson(responseBody, _provider);
-    if (json case {'error': final Object error}) {
-      throw _apiError(_redactKey(error.toString()), retryable: false);
+      if (exception.isRetryable && failure.isRateLimited) {
+        _pauseOnRateLimit(response.headers, error);
+      }
+      throw exception;
     }
     return _parseResponse(json);
   }
 
-  Future<LocalizationResponse> _attempt(Map<String, Object?> body) async {
+  Future<LocalizationResponse> _attempt(
+    Map<String, Object?> body,
+    LocalizationRun? run,
+  ) async {
     final client = io.HttpClient()..connectionTimeout = timeout;
+    final unregister = run?.whenStopped(() => client.close(force: true));
     try {
       return await _post(client, body).timeout(
         timeout,
@@ -233,6 +266,7 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
             throw _apiError('Request timed out after ${timeout.inSeconds}s'),
       );
     } finally {
+      unregister?.call();
       client.close(force: true);
     }
   }
@@ -242,23 +276,32 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     required String prompt,
     required Map<String, Object?> schema,
   }) async {
+    final run = LocalizationRun.current;
+    run?.throwIfStopped();
     await _acquire();
     try {
+      run?.throwIfStopped();
       final body = _requestBody(prompt, schema);
       for (var attempt = 1;; attempt++) {
         try {
-          await _waitForRequestSlot();
-          return await _attempt(body);
+          await _waitForRequestSlot(run);
+          run?.throwIfStopped();
+          return await _attempt(body, run);
         } on LocalizationResponseException {
           // The caller splits an unusable response into shorter requests.
           rethrow;
-        } on Object catch (e) {
+        } on Object catch (e, stackTrace) {
+          if (e case LocalizationApiException(isFatal: true)) {
+            // Stop the other workers before releasing this request's slot.
+            run?.fail(e, stackTrace);
+            rethrow;
+          }
+          run?.throwIfStopped();
           final retryable = e is! LocalizationApiException || e.isRetryable;
           if (!retryable || attempt >= retries) rethrow;
           $err('$_provider API call failed (attempt $attempt/$retries): $e');
-          await Future<void>.delayed(
-            Duration(milliseconds: 500 * (1 << (attempt - 1))),
-          );
+          final delay = Duration(milliseconds: 500 * (1 << (attempt - 1)));
+          await (run?.delay(delay) ?? Future<void>.delayed(delay));
         }
       }
     } finally {
@@ -296,8 +339,14 @@ class OpenAIClient extends _HttpLocalizationClient {
     String message, {
     int? statusCode,
     bool? retryable,
+    bool? fatal,
   }) =>
-      OpenAIApiException(message, statusCode: statusCode, retryable: retryable);
+      OpenAIApiException(
+        message,
+        statusCode: statusCode,
+        retryable: retryable,
+        fatal: fatal,
+      );
 
   /// Whether [model] is a reasoning model (the `gpt-5` and `o*` families).
   ///
@@ -400,8 +449,14 @@ class OpenAIClient extends _HttpLocalizationClient {
   /// Parses the raw body of an OpenAI Responses API answer.
   static LocalizationResponse parseResponseBody(String responseBody) {
     final json = _decodeJson(responseBody, 'OpenAI');
-    if (json case {'error': final Object error}) {
-      throw OpenAIApiException(error.toString(), retryable: false);
+    if (_responseError(json) case final Object error) {
+      final failure = _ProviderFailure(error, null);
+      throw OpenAIApiException(
+        error.toString(),
+        statusCode: failure.statusCode,
+        retryable: failure.retryable,
+        fatal: failure.kind?.fatal,
+      );
     }
     return _parseOpenAIResponse(json);
   }
@@ -730,22 +785,136 @@ void _checkFinishReason(
   }
 }
 
-Duration _rateLimitDelay(io.HttpHeaders headers, String body) {
+Object? _responseError(Object? json) => switch (json) {
+      {'error': final Object error} => error,
+      {'choices': [{'error': final Object error}, ...]} => error,
+      _ => null,
+    };
+
+class _ProviderFailure {
+  _ProviderFailure(Object? error, int? httpStatus)
+      : statusCode = httpStatus ??
+            switch (error) {
+              {'code': int code} when code >= 400 && code < 600 => code,
+              _ => null,
+            },
+        kind = _classifyProviderError(error);
+
+  final int? statusCode;
+  final _ProviderErrorKind? kind;
+
+  bool? get retryable => kind?.retryable ?? (statusCode == null ? false : null);
+
+  bool get isRateLimited =>
+      kind == _ProviderErrorKind.rateLimit ||
+      statusCode == io.HttpStatus.tooManyRequests;
+}
+
+enum _ProviderErrorKind {
+  fatalError(retryable: false, fatal: true),
+  requestError(retryable: false, fatal: false),
+  rateLimit(retryable: true, fatal: false),
+  temporary(retryable: true, fatal: false);
+
+  const _ProviderErrorKind({required this.retryable, required this.fatal});
+
+  final bool retryable;
+  final bool fatal;
+}
+
+_ProviderErrorKind? _classifyProviderError(Object? error) {
+  if (error is! Map<String, Object?>) return null;
+  final metadata = error['metadata'];
+  // OpenRouter uses 402 for both billing failures and concurrency throttling.
+  if (metadata
+      case {'reason': 'in_flight_budget_exhausted'} ||
+          {'limit_source': 'openrouter_in_flight_budget'}) {
+    return _ProviderErrorKind.rateLimit;
+  }
+  if (metadata
+      case {'flagged_input': String _} || {'patterns': List<Object?> _}) {
+    return _ProviderErrorKind.requestError;
+  }
+  final details = error['details'];
+  if (details case {'error_code': 'enforced_spend_limit_reached'}) {
+    return _ProviderErrorKind.fatalError;
+  }
+  // Gemini can return an invalid API key as HTTP 400.
+  if (details case final List<Object?> entries
+      when entries.any(
+        (detail) => switch (detail) {
+          {
+            'reason': 'API_KEY_INVALID' ||
+                'API_KEY_EXPIRED' ||
+                'API_KEY_SERVICE_BLOCKED' ||
+                'SERVICE_DISABLED' ||
+                'BILLING_DISABLED',
+          } =>
+            true,
+          _ => false,
+        },
+      )) {
+    return _ProviderErrorKind.fatalError;
+  }
+  return _providerErrorKind(error['code']) ??
+      _providerErrorKind(switch (metadata) {
+        {'error_type': final Object type} => type,
+        _ => null,
+      }) ??
+      _providerErrorKind(error['type']) ??
+      _providerErrorKind(error['status']);
+}
+
+_ProviderErrorKind? _providerErrorKind(Object? code) => switch (code) {
+      'invalid_api_key' ||
+      'authentication' ||
+      'authentication_error' ||
+      'UNAUTHENTICATED' ||
+      'permission_error' ||
+      'permission_denied' ||
+      'PERMISSION_DENIED' ||
+      'model_not_found' ||
+      'billing_error' ||
+      'billing_not_active' ||
+      'payment_required' ||
+      'insufficient_quota' ||
+      'credit_balance_exhausted' ||
+      'api_key_spend_limit_exceeded' ||
+      'project_spend_limit_exceeded' ||
+      'organization_spend_limit_exceeded' ||
+      'organization_usage_limit_exceeded' =>
+        _ProviderErrorKind.fatalError,
+      'content_filter' ||
+      'content_policy_violation' ||
+      'refusal' ||
+      'context_length_exceeded' =>
+        _ProviderErrorKind.requestError,
+      'rate_limit_exceeded' ||
+      'rate_limit_error' ||
+      'slow_down' ||
+      'RESOURCE_EXHAUSTED' =>
+        _ProviderErrorKind.rateLimit,
+      'overloaded_error' ||
+      'provider_overloaded' ||
+      'provider_unavailable' ||
+      'server_error' ||
+      'server_is_overloaded' ||
+      'internal_error' ||
+      'api_error' ||
+      'timeout_error' =>
+        _ProviderErrorKind.temporary,
+      _ => null,
+    };
+
+Duration _rateLimitDelay(io.HttpHeaders headers, Object? error) {
   final metadata = <String, String>{};
-  try {
-    // OpenRouter sometimes supplies upstream headers only in the JSON body.
-    if (jsonDecode(body)
-        case {
-          'error': {'metadata': {'headers': Map<String, Object?> values}},
-        }) {
-      for (final MapEntry(:key, :value) in values.entries) {
-        if (value is String || value is num) {
-          metadata[key.toLowerCase()] = value.toString();
-        }
+  // OpenRouter sometimes supplies upstream headers only in the JSON body.
+  if (error case {'metadata': {'headers': Map<String, Object?> values}}) {
+    for (final MapEntry(:key, :value) in values.entries) {
+      if (value is String || value is num) {
+        metadata[key.toLowerCase()] = value.toString();
       }
     }
-  } on FormatException {
-    // Some gateways return a plain-text error body.
   }
 
   final now = DateTime.now();
@@ -777,6 +946,15 @@ Object? _decodeJson(String body, String provider) {
     return jsonDecode(body);
   } on FormatException catch (e) {
     throw LocalizationResponseException('Malformed JSON from $provider: $e');
+  }
+}
+
+Object? _tryDecodeJson(String body) {
+  try {
+    return jsonDecode(body);
+  } on FormatException {
+    // Some gateways return a plain-text error body.
+    return null;
   }
 }
 

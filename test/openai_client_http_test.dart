@@ -258,6 +258,113 @@ void main() {
     expect(server.attempts, 1);
   });
 
+  test('exhausted billing aborts the run despite HTTP 429', () async {
+    final server = await FakeOpenAI.start((request, attempt) {
+      if (attempt > 1) {
+        request.response.write(okBody({'de': 'Hallo'}));
+        return;
+      }
+      request.response
+        ..statusCode = 429
+        ..headers.set('retry-after', '60')
+        ..write(jsonEncode({
+          'error': {
+            'code': 'insufficient_quota',
+            'type': 'insufficient_quota',
+            'message': 'Check billing for key sk-test',
+          },
+        }));
+    });
+    addTearDown(server.close);
+    final client = OpenAIClient(
+      apiKey: 'sk-test',
+      endpoint: server.endpoint,
+      workers: 2,
+      requestsPerMinute: 60,
+    );
+    final rows = extractEmptyCells(title: 'app', values: [
+      ['label', 'description', 'meta', 'en', 'de'],
+      ['greeting', '', '', 'Hello'],
+      ['farewell', '', '', 'Goodbye'],
+      ['thanks', '', '', 'Thank you'],
+    ]);
+    expect(rows, hasLength(3));
+
+    await expectLater(
+      localizeRows(rows: rows, client: client),
+      emitsInOrder([
+        emitsError(isA<OpenAIApiException>()
+            .having((e) => e.statusCode, 'statusCode', 429)
+            .having((e) => e.isFatal, 'isFatal', isTrue)
+            .having((e) => e.message, 'message', contains('[redacted]'))
+            .having((e) => e.message, 'message', isNot(contains('sk-test')))),
+        emitsDone,
+      ]),
+    ).timeout(const Duration(seconds: 5));
+    final (:prompt, :schema) = request(['de']);
+    final response = await client(prompt: prompt, schema: schema)
+        .timeout(const Duration(seconds: 5));
+    expect(response.localization['de'], {'text': 'Hallo'});
+    expect(server.attempts, 2);
+  });
+
+  test('retries a rate limit delivered inside an HTTP 200 response', () async {
+    final server = await FakeOpenAI.start((request, attempt) {
+      request.response.write(attempt == 1
+          ? jsonEncode({
+              'error': {'code': 429, 'message': 'Rate limit'}
+            })
+          : okBody({'uk': 'Привіт'}));
+    });
+    addTearDown(server.close);
+    final client = OpenAIClient(apiKey: 'sk-test', endpoint: server.endpoint);
+    final (:prompt, :schema) = request(['uk']);
+
+    final response = await client(prompt: prompt, schema: schema);
+
+    expect(response.localization['uk'], {'text': 'Привіт'});
+    expect(server.attempts, 2);
+  });
+
+  test('a fatal response disconnects another in-flight provider request',
+      () async {
+    final server = await io.HttpServer.bind(io.InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final connected = Completer<void>();
+    final disconnected = Completer<void>();
+    var requests = 0;
+    server.listen((request) async {
+      await request.drain<void>();
+      if (++requests == 1) {
+        final socket = await request.response.detachSocket(writeHeaders: false);
+        addTearDown(socket.destroy);
+        socket.listen((_) {}, onDone: () => disconnected.complete());
+        connected.complete();
+        return;
+      }
+      await connected.future;
+      request.response.statusCode = io.HttpStatus.forbidden;
+      await request.response.close();
+    });
+    final client = OpenAIClient(
+      apiKey: 'sk-test',
+      endpoint: Uri.http('${server.address.host}:${server.port}', '/responses'),
+      workers: 2,
+    );
+    final rows = extractEmptyCells(title: 'app', values: [
+      ['label', 'description', 'meta', 'en', 'de'],
+      ['greeting', '', '', 'Hello'],
+      ['farewell', '', '', 'Goodbye'],
+    ]);
+
+    await expectLater(
+      localizeRows(rows: rows, client: client),
+      emitsInOrder([emitsError(isA<OpenAIApiException>()), emitsDone]),
+    ).timeout(const Duration(seconds: 5));
+    await disconnected.future.timeout(const Duration(seconds: 5));
+    expect(requests, 2);
+  });
+
   test('does not retry unparseable output — the caller splits instead',
       () async {
     final server = await FakeOpenAI.start((request, _) async {

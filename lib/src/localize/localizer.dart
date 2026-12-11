@@ -6,6 +6,7 @@ import 'dart:collection';
 
 import '../common/sheet_layout.dart';
 import 'client.dart';
+import 'localization_run.dart';
 import 'models.dart';
 import 'prompt.dart';
 import 'utils.dart';
@@ -165,12 +166,20 @@ String? _text(Object? cell) => switch (cell) {
 /// placeholders), the batch is **not** retried as a whole. Instead every failed
 /// language is retried on its own, so a single problematic rare language
 /// cannot take its neighbours down with it.
+/// A fatal provider error stops work and is emitted as a stream error.
 Stream<LocalizeRow> localizeRows({
   required List<LocalizeRow> rows,
   required LocalizationClient client,
   int cellsPerBatch = 3,
   int? concurrentRows,
 }) {
+  if (rows.isEmpty) return const Stream<LocalizeRow>.empty();
+  late final StreamController<LocalizeRow> controller;
+  final run = LocalizationRun((error, stackTrace) {
+    controller.addError(error, stackTrace);
+    unawaited(controller.close());
+  });
+
   /// Translate [languages] of [row] in one request.
   /// Returns the languages that could not be localized.
   Future<List<String>> translate(
@@ -187,10 +196,13 @@ Stream<LocalizeRow> localizeRows({
       );
       data = await client(prompt: prompt, schema: schema);
     } on Object catch (e) {
+      if (e is LocalizationApiException && e.isFatal) rethrow;
+      if (run.isStopped) return const [];
       $err('Failed to localize "${row.label}" '
           '[${languages.join(', ')}]: $e');
       return languages;
     }
+    if (run.isStopped) return const [];
 
     if (data.label != row.label)
       $err('Mismatched label in response for "${row.label}": '
@@ -221,7 +233,7 @@ Stream<LocalizeRow> localizeRows({
     final codes = row.cells.map((e) => e.code).toList(growable: false);
     final retryAlone = <String>[];
 
-    for (var i = 0; i < codes.length; i += batchSize) {
+    for (var i = 0; i < codes.length && !run.isStopped; i += batchSize) {
       final batch = codes.skip(i).take(batchSize).toList(growable: false);
       if (batch.isEmpty) break;
       final failed = await translate(row, batch);
@@ -234,34 +246,43 @@ Stream<LocalizeRow> localizeRows({
       retryAlone.addAll(failed);
     }
 
-    if (retryAlone.isEmpty) return;
+    if (retryAlone.isEmpty || run.isStopped) return;
     $log('Retrying ${retryAlone.length} language(s) one by one '
         'for "${row.label}": ${retryAlone.join(', ')}');
     for (final code in retryAlone) {
+      if (run.isStopped) return;
       final failed = await translate(row, <String>[code]);
       if (failed.isNotEmpty)
         $err('Giving up on "$code" for "${row.label}" after fallback retry');
     }
   }
 
-  if (rows.isEmpty) return const Stream<LocalizeRow>.empty();
-  final controller = StreamController<LocalizeRow>();
   final workers = (concurrentRows ?? rows.length).clamp(1, rows.length);
   var next = 0;
   Future<void> processRows() async {
-    while (next < rows.length) {
+    while (!run.isStopped && next < rows.length) {
       final row = rows[next++];
       try {
         await localizeOne(row);
-        if (row.hasLocalizedCells) controller.add(row);
-      } on Object catch (e) {
-        $err('Error localizing row "${row.label}": $e');
+        if (!run.isStopped && row.hasLocalizedCells) controller.add(row);
+      } on Object catch (e, stackTrace) {
+        if (e case LocalizationApiException(isFatal: true)) {
+          run.fail(e, stackTrace);
+        } else if (!run.isStopped) {
+          $err('Error localizing row "${row.label}": $e');
+        }
       }
     }
   }
 
-  Future.wait<void>([
-    for (var i = 0; i < workers; i++) Future<void>(processRows),
-  ]).whenComplete(controller.close).ignore();
+  controller = StreamController<LocalizeRow>(
+    onListen: () => run.run(() async {
+      await Future.wait<void>([
+        for (var i = 0; i < workers; i++) Future<void>(processRows),
+      ]);
+      if (!controller.isClosed) unawaited(controller.close());
+    }),
+    onCancel: run.stop,
+  );
   return controller.stream;
 }

@@ -1270,10 +1270,17 @@ HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
 
 > **Only localization sheets are written to.** A sheet is localized only when its header matches `label | description | meta | <source> | <locale> ...` — that is, when the fourth column is a recognized source language. It does not have to be English: `ru`, `de`, `pt_BR` and any other known language code work just as well, and the rest of the row is translated *from* that language. Reference tables and notes kept in the same spreadsheet have ordinary data in the fourth column (e.g. `Family`, `Region`), which is not a language, so they are skipped with a warning rather than overwritten with translations. `--ignore` remains available for sheets that *do* match the layout but should be left alone anyway.
 
+Provider errors that apply to the entire run, such as invalid credentials,
+denied access, an unknown model or exhausted billing credits, stop
+`localize` with an error and exit code `1`. Ordinary rate limits (`429`),
+timeouts and temporary server failures are retried with backoff. Rate-limit
+responses can also pause new requests until `Retry-After` or `X-RateLimit-Reset`.
+If those retries run out, translation continues with the remaining work.
+
 Language models are unreliable on ambiguous or rare locale codes, so `localize` defends against that:
 
 - **Every locale code is spelled out for the model** — name, native endonym and, for codes that are routinely misread, an explicit warning. `uk` is sent as `uk — Ukrainian (українська) — Ukrainian (Cyrillic script). NOT English and NOT "United Kingdom"`, so it can no longer come back as English.
-- **A failed batch is split, not retried.** If a request for a batch of languages fails — timeout, truncated or invalid JSON, garbage output — the batch is *not* re-sent as-is. Each language of that batch is retried on its own, so one problematic rare language cannot take its neighbours down with it.
+- **Failed batches fall back to individual languages.** If the provider returns unusable output or the API retries are exhausted, each language in the batch gets its own request. A content rejection can also be isolated to the affected languages.
 - **Every translation is validated before it is written**: non-empty, ICU placeholders (`{name}`) and markup tags preserved exactly, no leaked markdown fences, no runaway output. An ICU source must give a translation that `generate`'s ICU parser accepts, with every placeholder used the same way (argument, plural or select); a `{{name}}` source must keep its `{{name}}` placeholders. A translation that fails validation is retried alone; only that one language is affected.
 - **Partial rows are still saved.** Languages that succeeded are written to the sheet even if one of their neighbours never worked; the failed cell stays empty and is picked up on the next run.
 
