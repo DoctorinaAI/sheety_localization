@@ -1,3 +1,8 @@
+## 0.8.2
+
+- **FIX** `localize` exits with code `1` and cancels pending provider work when the provider reports invalid credentials, denied access, an unknown model, exhausted credits, or an unsupported option that applies to every request. Permanent endpoint redirects also stop the run and report a URL error.
+- **FIX** `localize` honors `Retry-After` on temporary failures such as HTTP 503 and recognizes rate limits reported inside HTTP 200 responses. If retries are exhausted, failed batches fall back to single-language requests and localization continues.
+
 ## 0.8.1
 
 - **ADDED**: `localize --requests-per-minute` spaces model requests and retries. With a cap enabled, a bounded number of rows are translated at once so completed rows can be saved throughout a long run.

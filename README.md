@@ -1009,7 +1009,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
-      - run: dart pub global activate sheety_localization 0.8.1
+      - run: dart pub global activate sheety_localization 0.8.2
       - run: printf '%s' "$GOOGLE_SHEETS_KEY" > credentials.json
         env:
           GOOGLE_SHEETS_KEY: ${{ secrets.GOOGLE_SHEETS_KEY }}
@@ -1400,7 +1400,7 @@ docker build -t username/sheety:latest .
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -t username/sheety:latest \
-  -t username/sheety:0.8.1 \
+  -t username/sheety:0.8.2 \
   --push .
 ```
 
@@ -1412,7 +1412,7 @@ docker buildx build \
   `--check` in CI, so a sheet edit can never silently change a release.
 - **Never commit the service account key.** Inject it from a CI secret.
 - **Pin the generator version** (`dart pub add --dev sheety_localization` or
-  `dart pub global activate sheety_localization 0.8.1`). The output is
+  `dart pub global activate sheety_localization 0.8.2`). The output is
   deterministic for a given version, but may change between versions.
 - **Keep non-localization tabs** (notes, glossaries) in the spreadsheet. They
   are skipped automatically, and you can list them in `ignore` to silence the
