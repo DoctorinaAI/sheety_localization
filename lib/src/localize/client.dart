@@ -76,7 +76,7 @@ class LocalizationApiException implements Exception {
       _fatal ??
       (_retryable != true &&
           switch (statusCode) {
-            401 || 402 || 403 || 404 || 405 || 410 || 415 => true,
+            301 || 308 || 401 || 402 || 403 || 404 || 405 || 410 || 415 => true,
             _ => false,
           });
 
@@ -212,8 +212,12 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     }
   }
 
-  void _pauseOnRateLimit(io.HttpHeaders headers, Object? error) {
-    final delay = _rateLimitDelay(headers, error);
+  void _pauseBeforeRetry(
+    io.HttpHeaders headers,
+    Object? error, {
+    required bool rateLimited,
+  }) {
+    final delay = _retryDelay(headers, error, rateLimited: rateLimited);
     if (delay <= Duration.zero) return;
     // The pause applies to the provider queue, including workers with new work.
     final resumeAt = _clock.elapsedMicroseconds + delay.inMicroseconds;
@@ -230,6 +234,14 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     _headers.forEach(request.headers.set);
     request.add(utf8.encode(jsonEncode(body)));
     final response = await request.close();
+    if (response.statusCode
+        case io.HttpStatus.movedPermanently ||
+            io.HttpStatus.permanentRedirect) {
+      throw _apiError(
+        'Provider endpoint has moved. Check the configured URL.',
+        statusCode: response.statusCode,
+      );
+    }
     final ok = response.statusCode == io.HttpStatus.ok;
     final decoder = ok ? utf8.decoder : const Utf8Decoder(allowMalformed: true);
     final responseBody = await decoder.bind(response).join();
@@ -245,8 +257,12 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
         retryable: failure.retryable,
         fatal: failure.kind?.fatal,
       );
-      if (exception.isRetryable && failure.isRateLimited) {
-        _pauseOnRateLimit(response.headers, error);
+      if (exception.isRetryable) {
+        _pauseBeforeRetry(
+          response.headers,
+          error,
+          rateLimited: failure.isRateLimited,
+        );
       }
       throw exception;
     }
@@ -856,6 +872,21 @@ _ProviderErrorKind? _classifyProviderError(Object? error) {
       )) {
     return _ProviderErrorKind.fatalError;
   }
+  // These options are fixed for the whole run. Prompt and schema validation
+  // errors can depend on the row or the number of languages in the batch.
+  if (error
+      case {'type': 'invalid_request_error', 'param': 'service_tier'} ||
+          {
+            'code': 'unsupported_parameter' || 'unsupported_value',
+            'param': 'model' ||
+                'temperature' ||
+                'top_p' ||
+                'reasoning.effort' ||
+                'text.format.type' ||
+                'response_format.type',
+          }) {
+    return _ProviderErrorKind.fatalError;
+  }
   return _providerErrorKind(error['code']) ??
       _providerErrorKind(switch (metadata) {
         {'error_type': final Object type} => type,
@@ -906,7 +937,11 @@ _ProviderErrorKind? _providerErrorKind(Object? code) => switch (code) {
       _ => null,
     };
 
-Duration _rateLimitDelay(io.HttpHeaders headers, Object? error) {
+Duration _retryDelay(
+  io.HttpHeaders headers,
+  Object? error, {
+  required bool rateLimited,
+}) {
   final metadata = <String, String>{};
   // OpenRouter sometimes supplies upstream headers only in the JSON body.
   if (error case {'metadata': {'headers': Map<String, Object?> values}}) {
@@ -932,6 +967,7 @@ Duration _rateLimitDelay(io.HttpHeaders headers, Object? error) {
     }
   }
 
+  if (!rateLimited) return Duration.zero;
   const resetHeader = 'x-ratelimit-reset';
   final reset =
       int.tryParse(headers.value(resetHeader) ?? metadata[resetHeader] ?? '');

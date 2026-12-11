@@ -177,6 +177,30 @@ void main() {
     expect(arrival.last - arrival.first, greaterThanOrEqualTo(900));
   });
 
+  test('honors Retry-After on HTTP 503', () async {
+    final clock = Stopwatch()..start();
+    final arrival = <int>[];
+    final server = await FakeOpenAI.start((request, attempt) {
+      arrival.add(clock.elapsedMilliseconds);
+      if (attempt == 1) {
+        request.response
+          ..statusCode = io.HttpStatus.serviceUnavailable
+          ..headers.set('retry-after', '1');
+        return;
+      }
+      request.response.write(okBody({'uk': 'Привіт'}));
+    });
+    addTearDown(server.close);
+    final client = OpenAIClient(apiKey: 'sk-test', endpoint: server.endpoint);
+    final (:prompt, :schema) = request(['uk']);
+
+    final response = await client(prompt: prompt, schema: schema);
+
+    expect(response.localization['uk'], {'text': 'Привіт'});
+    expect(arrival, hasLength(2));
+    expect(arrival.last - arrival.first, greaterThanOrEqualTo(900));
+  });
+
   test('paces concurrent requests with the configured rate', () async {
     final clock = Stopwatch()..start();
     final arrival = <int>[];
@@ -257,6 +281,59 @@ void main() {
     );
     expect(server.attempts, 1);
   });
+
+  for (final status in [301, 308]) {
+    test('reports a permanent redirect ($status) as an endpoint error',
+        () async {
+      final server = await FakeOpenAI.start((request, _) {
+        request.response
+          ..statusCode = status
+          ..headers.set('location', '/new-endpoint');
+      });
+      addTearDown(server.close);
+      final client = OpenAIClient(apiKey: 'sk-test', endpoint: server.endpoint);
+      final (:prompt, :schema) = request(['uk']);
+
+      await expectLater(
+        client(prompt: prompt, schema: schema),
+        throwsA(isA<OpenAIApiException>()
+            .having((e) => e.statusCode, 'statusCode', status)
+            .having((e) => e.isFatal, 'isFatal', isTrue)
+            .having((e) => e.message, 'message', contains('configured URL'))),
+      );
+      expect(server.attempts, 1);
+    });
+  }
+
+  for (final (parameter, isFatal) in [
+    ('reasoning.effort', true),
+    ('input', false)
+  ]) {
+    test('classifies an HTTP 400 unsupported value for $parameter', () async {
+      final server = await FakeOpenAI.start((request, _) {
+        request.response
+          ..statusCode = io.HttpStatus.badRequest
+          ..write(jsonEncode({
+            'error': {
+              'type': 'invalid_request_error',
+              'code': 'unsupported_value',
+              'param': parameter,
+            },
+          }));
+      });
+      addTearDown(server.close);
+      final client = OpenAIClient(apiKey: 'sk-test', endpoint: server.endpoint);
+      final (:prompt, :schema) = request(['uk']);
+
+      await expectLater(
+        client(prompt: prompt, schema: schema),
+        throwsA(isA<OpenAIApiException>()
+            .having((e) => e.isFatal, 'isFatal', isFatal)
+            .having((e) => e.isRetryable, 'isRetryable', isFalse)),
+      );
+      expect(server.attempts, 1);
+    });
+  }
 
   test('exhausted billing aborts the run despite HTTP 429', () async {
     final server = await FakeOpenAI.start((request, attempt) {

@@ -1271,10 +1271,11 @@ HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
 > **Only localization sheets are written to.** A sheet is localized only when its header matches `label | description | meta | <source> | <locale> ...` — that is, when the fourth column is a recognized source language. It does not have to be English: `ru`, `de`, `pt_BR` and any other known language code work just as well, and the rest of the row is translated *from* that language. Reference tables and notes kept in the same spreadsheet have ordinary data in the fourth column (e.g. `Family`, `Region`), which is not a language, so they are skipped with a warning rather than overwritten with translations. `--ignore` remains available for sheets that *do* match the layout but should be left alone anyway.
 
 Provider errors that apply to the entire run, such as invalid credentials,
-denied access, an unknown model or exhausted billing credits, stop
-`localize` with an error and exit code `1`. Ordinary rate limits (`429`),
-timeouts and temporary server failures are retried with backoff. Rate-limit
-responses can also pause new requests until `Retry-After` or `X-RateLimit-Reset`.
+denied access, an unknown model, exhausted billing credits or a permanently
+moved endpoint, stop `localize` with an error and exit code `1`. Ordinary rate
+limits (`429`), timeouts and temporary server failures such as `503` are retried
+with backoff. `Retry-After` can pause all new requests to the provider. Rate
+limits can also use `X-RateLimit-Reset`.
 If those retries run out, translation continues with the remaining work.
 
 Language models are unreliable on ambiguous or rare locale codes, so `localize` defends against that:
