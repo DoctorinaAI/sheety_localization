@@ -24,8 +24,9 @@ typedef _Request = ({
 
 Future<({LocalizationResponse response, _Request request})> _exchange(
   LocalizationClient Function(Uri endpoint) createClient,
-  Map<String, Object?> answer,
-) async {
+  Map<String, Object?> answer, {
+  int statusCode = HttpStatus.ok,
+}) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final received = Completer<_Request>();
   server.listen((incoming) async {
@@ -39,7 +40,9 @@ Future<({LocalizationResponse response, _Request request})> _exchange(
       headers: headers,
       body: body as Map<String, Object?>,
     ));
-    incoming.response.write(jsonEncode(answer));
+    incoming.response
+      ..statusCode = statusCode
+      ..write(jsonEncode(answer));
     await incoming.response.close();
   });
   try {
@@ -208,6 +211,51 @@ void main() {
       ),
       throwsA(isA<LocalizationResponseException>()
           .having((e) => e.message, 'message', contains('length'))),
+    );
+  });
+
+  test('Gemini identifies an invalid API key in an HTTP 400 response',
+      () async {
+    await expectLater(
+      _exchange(
+        (endpoint) => GeminiClient(apiKey: 'gemini-key', endpoint: endpoint),
+        {
+          'error': {
+            'code': 400,
+            'status': 'INVALID_ARGUMENT',
+            'details': [
+              {'reason': 'API_KEY_INVALID'}
+            ],
+          },
+        },
+        statusCode: HttpStatus.badRequest,
+      ),
+      throwsA(isA<LocalizationApiException>()
+          .having((error) => error.isFatal, 'isFatal', isTrue)
+          .having((error) => error.isRetryable, 'isRetryable', isFalse)),
+    );
+  });
+
+  test('OpenRouter treats an HTTP 403 content refusal as request-specific',
+      () async {
+    await expectLater(
+      _exchange(
+        (endpoint) => ChatCompletionsClient.openRouter(
+          apiKey: 'router-key',
+          model: 'test-model',
+          endpoint: endpoint,
+        ),
+        {
+          'error': {
+            'code': 403,
+            'metadata': {'error_type': 'content_policy_violation'},
+          },
+        },
+        statusCode: HttpStatus.forbidden,
+      ),
+      throwsA(isA<LocalizationApiException>()
+          .having((error) => error.isFatal, 'isFatal', isFalse)
+          .having((error) => error.isRetryable, 'isRetryable', isFalse)),
     );
   });
 }

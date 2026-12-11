@@ -1009,7 +1009,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
-      - run: dart pub global activate sheety_localization 0.8.1
+      - run: dart pub global activate sheety_localization 0.8.2
       - run: printf '%s' "$GOOGLE_SHEETS_KEY" > credentials.json
         env:
           GOOGLE_SHEETS_KEY: ${{ secrets.GOOGLE_SHEETS_KEY }}
@@ -1270,10 +1270,18 @@ HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
 
 > **Only localization sheets are written to.** A sheet is localized only when its header matches `label | description | meta | <source> | <locale> ...` — that is, when the fourth column is a recognized source language. It does not have to be English: `ru`, `de`, `pt_BR` and any other known language code work just as well, and the rest of the row is translated *from* that language. Reference tables and notes kept in the same spreadsheet have ordinary data in the fourth column (e.g. `Family`, `Region`), which is not a language, so they are skipped with a warning rather than overwritten with translations. `--ignore` remains available for sheets that *do* match the layout but should be left alone anyway.
 
+Provider errors that apply to the entire run, such as invalid credentials,
+denied access, an unknown model, exhausted billing credits or a permanently
+moved endpoint, stop `localize` with an error and exit code `1`. Ordinary rate
+limits (`429`), timeouts and temporary server failures such as `503` are retried
+with backoff. `Retry-After` can pause all new requests to the provider. Rate
+limits can also use `X-RateLimit-Reset`.
+If those retries run out, translation continues with the remaining work.
+
 Language models are unreliable on ambiguous or rare locale codes, so `localize` defends against that:
 
 - **Every locale code is spelled out for the model** — name, native endonym and, for codes that are routinely misread, an explicit warning. `uk` is sent as `uk — Ukrainian (українська) — Ukrainian (Cyrillic script). NOT English and NOT "United Kingdom"`, so it can no longer come back as English.
-- **A failed batch is split, not retried.** If a request for a batch of languages fails — timeout, truncated or invalid JSON, garbage output — the batch is *not* re-sent as-is. Each language of that batch is retried on its own, so one problematic rare language cannot take its neighbours down with it.
+- **Failed batches fall back to individual languages.** If the provider returns unusable output or the API retries are exhausted, each language in the batch gets its own request. A content rejection can also be isolated to the affected languages.
 - **Every translation is validated before it is written**: non-empty, ICU placeholders (`{name}`) and markup tags preserved exactly, no leaked markdown fences, no runaway output. An ICU source must give a translation that `generate`'s ICU parser accepts, with every placeholder used the same way (argument, plural or select); a `{{name}}` source must keep its `{{name}}` placeholders. A translation that fails validation is retried alone; only that one language is affected.
 - **Partial rows are still saved.** Languages that succeeded are written to the sheet even if one of their neighbours never worked; the failed cell stays empty and is picked up on the next run.
 
@@ -1392,7 +1400,7 @@ docker build -t username/sheety:latest .
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -t username/sheety:latest \
-  -t username/sheety:0.8.1 \
+  -t username/sheety:0.8.2 \
   --push .
 ```
 
@@ -1404,7 +1412,7 @@ docker buildx build \
   `--check` in CI, so a sheet edit can never silently change a release.
 - **Never commit the service account key.** Inject it from a CI secret.
 - **Pin the generator version** (`dart pub add --dev sheety_localization` or
-  `dart pub global activate sheety_localization 0.8.1`). The output is
+  `dart pub global activate sheety_localization 0.8.2`). The output is
   deterministic for a given version, but may change between versions.
 - **Keep non-localization tabs** (notes, glossaries) in the spreadsheet. They
   are skipped automatically, and you can list them in `ignore` to silence the

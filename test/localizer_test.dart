@@ -276,6 +276,66 @@ void main() {
       expect(emitted.map((r) => r.label), ['good']);
     });
 
+    test('reports a fatal provider error and closes while a row is pending',
+        () async {
+      const error =
+          LocalizationApiException('test', 'Forbidden', statusCode: 403);
+      final pending = Completer<Map<String, String>>();
+      final started = Completer<void>();
+      final client = FakeClient((languages) async {
+        if (languages.first == 'fr') {
+          await started.future;
+          throw error;
+        }
+        started.complete();
+        return pending.future;
+      });
+      final rows = [
+        rowWith(['fr', 'it', 'uk']),
+        rowWith(['de', 'ru']),
+        rowWith(['es'])
+      ];
+
+      try {
+        await expectLater(
+          localizeRows(
+              rows: rows, client: client, cellsPerBatch: 2, concurrentRows: 2),
+          emitsInOrder([emitsError(same(error)), emitsDone]),
+        ).timeout(const Duration(seconds: 5));
+      } finally {
+        pending.complete({'de': 'Hallo', 'ru': 'Привет'});
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(client.calls, [
+        ['fr', 'it'],
+        ['de', 'ru']
+      ]);
+      expect(rows.every((row) => !row.hasLocalizedCells), isTrue);
+    });
+
+    test('continues to later rows after a rate-limited request fails',
+        () async {
+      final client = FakeClient((languages) {
+        if (languages.single == 'fr') {
+          throw const LocalizationApiException('test', 'Rate limit',
+              statusCode: 429);
+        }
+        return translateAll(languages);
+      });
+      final good = rowWith(['de']);
+
+      final result = await localizeRows(
+        rows: [
+          rowWith(['fr']),
+          good
+        ],
+        client: client,
+        concurrentRows: 1,
+      ).toList();
+
+      expect(result, [same(good)]);
+    });
+
     test('is empty for no rows', () async {
       final client = FakeClient(translateAll);
       expect(
