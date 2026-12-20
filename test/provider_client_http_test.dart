@@ -70,6 +70,22 @@ const _chatAnswer = {
   ],
 };
 
+const _claudeAnswer = {
+  'stop_reason': 'end_turn',
+  'content': [
+    {'type': 'thinking', 'thinking': 'Thinking...'},
+    {'type': 'text', 'text': _payload},
+  ],
+};
+
+const _cachedSystemBlock = [
+  {
+    'type': 'text',
+    'text': _systemPrompt,
+    'cache_control': {'type': 'ephemeral'},
+  },
+];
+
 void main() {
   test('Gemini posts a structured request and ignores thinking parts',
       () async {
@@ -110,6 +126,7 @@ void main() {
         ],
       },
     ]);
+    expect(request.body, isNot(contains('cachedContent')));
     final config = request.body['generationConfig'] as Map<String, Object?>;
     expect(config['responseMimeType'], 'application/json');
     final schema = config['responseJsonSchema'] as Map<String, Object?>;
@@ -130,13 +147,7 @@ void main() {
         systemPrompt: _systemPrompt,
         endpoint: endpoint,
       ),
-      {
-        'stop_reason': 'end_turn',
-        'content': [
-          {'type': 'thinking', 'thinking': 'Thinking...'},
-          {'type': 'text', 'text': _payload},
-        ],
-      },
+      _claudeAnswer,
     );
 
     expect(response.localization['de'], {'text': 'Hallo'});
@@ -150,6 +161,24 @@ void main() {
     expect(config, contains('"required":["de"]'));
     expect(config, isNot(contains('minLength')));
     expect(jsonEncode(_translation.schema), contains('minLength'));
+  });
+
+  test('Claude caches just the system prompt when enabled', () async {
+    final (:response, :request) = await _exchange(
+      (endpoint) => ClaudeClient(
+        apiKey: 'claude-key',
+        systemPrompt: _systemPrompt,
+        cacheSystemPrompt: true,
+        endpoint: endpoint,
+      ),
+      _claudeAnswer,
+    );
+
+    expect(response.label, 'greeting');
+    expect(request.body['system'], _cachedSystemBlock);
+    expect(request.body['messages'], [
+      {'role': 'user', 'content': _translation.prompt},
+    ]);
   });
 
   test('OpenRouter requests a route with JSON Schema support', () async {
@@ -167,6 +196,8 @@ void main() {
     expect(request.headers['authorization'], 'Bearer router-key');
     expect(request.body['model'], 'google/gemini-3.8-flash');
     expect(request.body['provider'], {'require_parameters': true});
+    expect(request.body['max_tokens'], 9984);
+    expect(request.body, isNot(contains('session_id')));
     expect(request.body['messages'], [
       {'role': 'system', 'content': _systemPrompt},
       {'role': 'user', 'content': _translation.prompt},
@@ -175,6 +206,39 @@ void main() {
     expect(format['type'], 'json_schema');
     expect(format['json_schema'], containsPair('strict', true));
   });
+
+  for (final model in [
+    'anthropic/claude-sonnet-4.6',
+    'google/gemini-3.8-flash',
+    'google/gemini-4-neon',
+    'openai/gpt-5-mini',
+  ]) {
+    test('OpenRouter enables supported caching for $model on opt-in', () async {
+      final (:response, :request) = await _exchange(
+        (endpoint) => ChatCompletionsClient.openRouter(
+          apiKey: 'router-key',
+          model: model,
+          systemPrompt: _systemPrompt,
+          cacheSystemPrompt: true,
+          endpoint: endpoint,
+        ),
+        _chatAnswer,
+      );
+
+      expect(response.label, 'greeting');
+      expect(request.body['session_id'], matches(r'^sheety-[0-9a-f]{32}$'));
+      final systemContent = switch (model) {
+        'anthropic/claude-sonnet-4.6' ||
+        'google/gemini-3.8-flash' =>
+          _cachedSystemBlock,
+        _ => _systemPrompt,
+      };
+      expect(request.body['messages'], [
+        {'role': 'system', 'content': systemContent},
+        {'role': 'user', 'content': _translation.prompt},
+      ]);
+    });
+  }
 
   test('custom Chat Completions uses the supplied URL without a key', () async {
     final (:response, :request) = await _exchange(
@@ -190,6 +254,7 @@ void main() {
     expect(request.uri.toString(), '/gateway/chat/completions?version=1');
     expect(request.headers['authorization'], isNull);
     expect(request.body, isNot(contains('provider')));
+    expect(request.body, isNot(contains('max_tokens')));
     expect(request.body['model'], 'local-model');
   });
 

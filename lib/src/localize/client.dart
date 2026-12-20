@@ -2,11 +2,13 @@
 library;
 
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io' as io;
 
+import 'package:crypto/crypto.dart';
+
 import 'localization_run.dart';
+import 'request_limiter.dart';
 import 'utils.dart';
 
 /// Structured payload returned by the model for a single localization request.
@@ -121,10 +123,10 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
     int requestsPerMinute = 0,
     this.systemPrompt,
     this.timeout = const Duration(seconds: 120),
-  })  : _available = workers < 1 ? 1 : workers,
-        _requestSpacing = requestsPerMinute <= 0
-            ? 0
-            : (Duration.microsecondsPerSecond * 60 / requestsPerMinute).ceil();
+  }) : _limiter = RequestLimiter(
+          workers: workers,
+          requestsPerMinute: requestsPerMinute,
+        );
 
   /// API key for the provider. An empty key can be used for a local server.
   final String apiKey;
@@ -140,6 +142,19 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
 
   /// Optional instructions sent as a system prompt.
   final String? systemPrompt;
+
+  String? get _cacheableSystemPrompt => switch (systemPrompt) {
+        final String text when text.trim().isNotEmpty => text,
+        _ => null,
+      };
+
+  // A cache routing hint identifies only the shared prompt. Neither row data
+  // nor credentials belong in it, and the provider scopes its own cache.
+  late final String? _systemPromptCacheKey = switch (_cacheableSystemPrompt) {
+    final String text =>
+      'sheety-${sha256.convert(utf8.encode(text)).toString().substring(0, 32)}',
+    _ => null,
+  };
 
   /// Hard wall-clock limit for one request attempt.
   final Duration timeout;
@@ -171,57 +186,17 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
         fatal: fatal,
       );
 
-  int _available;
-  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
-  final int _requestSpacing;
-  final Stopwatch _clock = Stopwatch()..start();
-  int _nextRequestAt = 0;
-
-  Future<void> _acquire() {
-    if (_available > 0) {
-      _available--;
-      return Future<void>.value();
-    }
-    final completer = Completer<void>();
-    _waiters.add(completer);
-    return completer.future;
-  }
-
-  void _release() {
-    if (_waiters.isNotEmpty) {
-      _waiters.removeFirst().complete();
-    } else {
-      _available++;
-    }
-  }
+  final RequestLimiter _limiter;
 
   String _redactKey(String message) =>
       apiKey.isEmpty ? message : message.replaceAll(apiKey, '[redacted]');
-
-  Future<void> _waitForRequestSlot(LocalizationRun? run) async {
-    while (true) {
-      run?.throwIfStopped();
-      final now = _clock.elapsedMicroseconds;
-      final wait = _nextRequestAt - now;
-      if (wait <= 0) {
-        _nextRequestAt = now + _requestSpacing;
-        return;
-      }
-      final delay = Duration(microseconds: wait);
-      await (run?.delay(delay) ?? Future<void>.delayed(delay));
-    }
-  }
 
   void _pauseBeforeRetry(
     io.HttpHeaders headers,
     Object? error, {
     required bool rateLimited,
   }) {
-    final delay = _retryDelay(headers, error, rateLimited: rateLimited);
-    if (delay <= Duration.zero) return;
-    // The pause applies to the provider queue, including workers with new work.
-    final resumeAt = _clock.elapsedMicroseconds + delay.inMicroseconds;
-    if (resumeAt > _nextRequestAt) _nextRequestAt = resumeAt;
+    _limiter.pause(_retryDelay(headers, error, rateLimited: rateLimited));
   }
 
   Future<LocalizationResponse> _post(
@@ -294,13 +269,13 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
   }) async {
     final run = LocalizationRun.current;
     run?.throwIfStopped();
-    await _acquire();
+    await _limiter.acquire();
     try {
       run?.throwIfStopped();
       final body = _requestBody(prompt, schema);
       for (var attempt = 1;; attempt++) {
         try {
-          await _waitForRequestSlot(run);
+          await _limiter.waitForRequestSlot(run);
           run?.throwIfStopped();
           return await _attempt(body, run);
         } on LocalizationResponseException {
@@ -321,7 +296,7 @@ abstract class _HttpLocalizationClient implements LocalizationClient {
         }
       }
     } finally {
-      _release();
+      _limiter.release();
     }
   }
 }
@@ -427,6 +402,8 @@ class OpenAIClient extends _HttpLocalizationClient {
         'model': model, // e.g. "gpt-5-mini"
         // System prompt goes into `instructions` for Responses API
         if (systemPrompt != null) 'instructions': systemPrompt,
+        if (_systemPromptCacheKey case final String key)
+          'prompt_cache_key': key,
 
         // User prompt goes into `input` with explicit content typing
         'input': [
@@ -535,11 +512,14 @@ class ChatCompletionsClient extends _HttpLocalizationClient {
     super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
-  }) : _openRouter = false;
+  })  : _openRouter = false,
+        _cacheSystemPrompt = false;
 
   /// Creates a client using OpenRouter's Chat Completions API.
   ///
   /// Set [requestsPerMinute] to pace all requests, including retries.
+  /// Set [cacheSystemPrompt] to request sticky routing for the shared system
+  /// prompt and explicit ephemeral caching on supported models.
   ChatCompletionsClient.openRouter({
     required super.apiKey,
     required super.model,
@@ -548,14 +528,25 @@ class ChatCompletionsClient extends _HttpLocalizationClient {
     super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
+    bool cacheSystemPrompt = false,
     Uri? endpoint,
   })  : _openRouter = true,
+        _cacheSystemPrompt = cacheSystemPrompt,
         super(
           endpoint: endpoint ??
               Uri.https('openrouter.ai', '/api/v1/chat/completions'),
         );
 
   final bool _openRouter;
+  final bool _cacheSystemPrompt;
+
+  bool get _supportsCacheBreakpoint {
+    final id = model.startsWith('~') ? model.substring(1) : model;
+    return id.startsWith('anthropic/claude-') ||
+        id.startsWith('google/gemini-2.5-') ||
+        id.startsWith('google/gemini-3-') ||
+        id.startsWith('google/gemini-3.');
+  }
 
   @override
   String get _provider => _openRouter ? 'OpenRouter' : 'Chat Completions';
@@ -567,8 +558,16 @@ class ChatCompletionsClient extends _HttpLocalizationClient {
   ) =>
       {
         'model': model,
+        if (_cacheSystemPrompt && _systemPromptCacheKey != null)
+          'session_id': _systemPromptCacheKey,
         'messages': [
-          if (systemPrompt != null) {'role': 'system', 'content': systemPrompt},
+          if (systemPrompt != null)
+            {
+              'role': 'system',
+              'content': _cacheSystemPrompt && _supportsCacheBreakpoint
+                  ? _cachedSystemContent(_cacheableSystemPrompt) ?? systemPrompt
+                  : systemPrompt,
+            },
           {'role': 'user', 'content': prompt},
         ],
         'response_format': {
@@ -579,7 +578,12 @@ class ChatCompletionsClient extends _HttpLocalizationClient {
             'schema': _withoutMinLength(schema),
           },
         },
-        if (_openRouter) 'provider': {'require_parameters': true},
+        if (_openRouter) ...{
+          'provider': {'require_parameters': true},
+          // Without a ceiling OpenRouter can reserve the model's full output
+          // allowance against the key's budget for even a one-language request.
+          'max_tokens': _outputTokenBudget(schema, reserve: 8192),
+        },
       };
 
   @override
@@ -646,6 +650,7 @@ class GeminiClient extends _HttpLocalizationClient {
   ) =>
       {
         if (systemPrompt != null)
+          // The stable prefix is eligible for Gemini's implicit context cache.
           'systemInstruction': {
             'parts': [
               {'text': systemPrompt},
@@ -698,6 +703,7 @@ class ClaudeClient extends _HttpLocalizationClient {
   /// Creates a client for the Claude API.
   ///
   /// Set [requestsPerMinute] to pace all requests, including retries.
+  /// Set [cacheSystemPrompt] to request ephemeral caching of the system prompt.
   ClaudeClient({
     required super.apiKey,
     super.model = defaultModel,
@@ -706,13 +712,17 @@ class ClaudeClient extends _HttpLocalizationClient {
     super.requestsPerMinute,
     super.systemPrompt,
     super.timeout,
+    bool cacheSystemPrompt = false,
     Uri? endpoint,
-  }) : super(
+  })  : _cacheSystemPrompt = cacheSystemPrompt,
+        super(
           endpoint: endpoint ?? Uri.https('api.anthropic.com', '/v1/messages'),
         );
 
   /// Claude model used by default.
   static const defaultModel = 'claude-sonnet-4-6';
+
+  final bool _cacheSystemPrompt;
 
   @override
   String get _provider => 'Claude';
@@ -730,7 +740,10 @@ class ClaudeClient extends _HttpLocalizationClient {
   ) =>
       {
         'model': model,
-        if (systemPrompt != null) 'system': systemPrompt,
+        if (systemPrompt != null)
+          'system': _cacheSystemPrompt
+              ? _cachedSystemContent(_cacheableSystemPrompt) ?? systemPrompt
+              : systemPrompt,
         'messages': [
           {'role': 'user', 'content': prompt},
         ],
@@ -768,6 +781,17 @@ class ClaudeClient extends _HttpLocalizationClient {
     );
   }
 }
+
+List<Map<String, Object?>>? _cachedSystemContent(String? systemPrompt) =>
+    systemPrompt == null
+        ? null
+        : [
+            {
+              'type': 'text',
+              'text': systemPrompt,
+              'cache_control': {'type': 'ephemeral'},
+            },
+          ];
 
 int _outputTokenBudget(Map<String, Object?> schema, {int reserve = 0}) {
   final languages = OpenAIClient.languagesOf(schema);

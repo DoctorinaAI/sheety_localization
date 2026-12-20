@@ -51,6 +51,19 @@ LocalizeRow rowWith(List<String> codes) => LocalizeRow(
 Map<String, String> translateAll(List<String> languages) =>
     <String, String>{for (final code in languages) code: 'text-$code'};
 
+class RecordingSheets implements SheetsGateway {
+  RecordingSheets(this.onWrite);
+
+  final Future<void> Function(List<SheetUpdate>) onWrite;
+
+  @override
+  Stream<SheetData> fetch({List<RegExp> ignore = const []}) =>
+      const Stream.empty();
+
+  @override
+  Future<void> write(List<SheetUpdate> updates) => onWrite(updates);
+}
+
 void main() {
   // Keep the test output clean: the pipeline logs every rejection to stderr.
   final logOut = $log, errOut = $err;
@@ -61,6 +74,86 @@ void main() {
   tearDown(() {
     $log = logOut;
     $err = errOut;
+  });
+
+  group('localizeSheet', () {
+    test('saves validated cells from active rows before a fatal error',
+        () async {
+      const error = LocalizationApiException('test', 'Credits exhausted',
+          statusCode: 402);
+      final pending = Completer<Map<String, String>>();
+      final pendingStarted = Completer<void>();
+      final writeStarted = Completer<void>();
+      final allowWrite = Completer<void>();
+      final client = FakeClient((languages) async {
+        switch (languages.single) {
+          case 'it':
+            await pendingStarted.future;
+            throw error;
+          case 'ru':
+            pendingStarted.complete();
+            return pending.future;
+          default:
+            return translateAll(languages);
+        }
+      });
+      final updates = <(String, String)>[];
+      final sheets = RecordingSheets((batch) async {
+        if (!writeStarted.isCompleted) writeStarted.complete();
+        await allowWrite.future;
+        updates.addAll(batch.map((update) => (update.range, update.value)));
+      });
+      var finished = false;
+      final result = localizeSheet(
+        sheets: sheets,
+        title: 'landing',
+        rows: [
+          rowWith(['fr', 'it', 'ja']),
+          rowWith(['de', 'ru'])..row = 2,
+          rowWith(['es'])..row = 3,
+        ],
+        client: client,
+        cellsPerBatch: 1,
+        workers: 2,
+      ).whenComplete(() => finished = true);
+      final done = expectLater(result, throwsA(same(error)));
+      try {
+        await writeStarted.future.timeout(const Duration(seconds: 5));
+        expect(finished, isFalse);
+      } finally {
+        allowWrite.complete();
+        await done.timeout(const Duration(seconds: 5));
+        pending.complete({'ru': 'Привет'});
+      }
+      expect(
+          updates, [("'landing'!E2", 'text-fr'), ("'landing'!E3", 'text-de')]);
+      expect(client.calls.map((languages) => languages.single),
+          unorderedEquals(['fr', 'it', 'de', 'ru']));
+    });
+
+    test('reports failed writes after saving other rows', () async {
+      final saved = <String>[];
+      final sheets = RecordingSheets((batch) async {
+        final range = batch.single.range;
+        if (range.endsWith('2')) {
+          throw const SheetsException('Bad range', statusCode: 400);
+        }
+        saved.add(range);
+      });
+      final failures = await localizeSheet(
+        sheets: sheets,
+        title: 'landing',
+        rows: [
+          rowWith(['fr']),
+          rowWith(['de'])..row = 2
+        ],
+        client: FakeClient(translateAll),
+        cellsPerBatch: 1,
+        workers: 1,
+      );
+      expect(failures, 1);
+      expect(saved, ["'landing'!E3"]);
+    });
   });
 
   group('localizeRows', () {

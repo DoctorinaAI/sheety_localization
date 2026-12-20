@@ -9,6 +9,7 @@ import 'package:googleapis_auth/auth_io.dart';
 import 'package:sheety_localization/sheety_localization.dart';
 import 'package:sheety_localization/src/generate/source.dart'
     show SheetSourceException, readServiceAccountCredentials, redactCredentials;
+import 'package:sheety_localization/src/localize/local_harness_client.dart';
 
 /// Translate missing cells in a Google Sheet.
 void main(List<String>? $arguments) => runZonedGuarded<void>(
@@ -45,6 +46,11 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
         final endpointOption = excludeQuotes(args.option('endpoint'));
         final provider = args.option('provider') ??
             (endpointOption == null ? 'openai' : 'chat-completions');
+        final harness = switch (provider) {
+          'codex' => LocalHarness.codex,
+          'claude-code' => LocalHarness.claudeCode,
+          _ => null,
+        };
         final model = excludeQuotes(args.option('model')) ??
             switch (provider) {
               'openai' => OpenAIClient.defaultModel,
@@ -52,6 +58,7 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               'claude' => ClaudeClient.defaultModel,
               _ => null,
             };
+        final cacheSystemPrompt = args.flag('cache-system-prompt');
         final promptPath = excludeQuotes(args.option('prompt'));
         final ignore = excludeQuotes(args.option('ignore'))
                 ?.split(',')
@@ -98,8 +105,15 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
             $err('Error: Missing required argument --sheet');
             io.exit(1);
           }
-          if (model == null || model.trim().isEmpty) {
+          if ((model == null && harness == null) ||
+              model?.trim().isEmpty == true) {
             $err('Error: --model is required for --provider=$provider');
+            io.exit(1);
+          }
+          if (cacheSystemPrompt &&
+              provider != 'claude' &&
+              provider != 'openrouter') {
+            $err('Error: --cache-system-prompt requires Claude or OpenRouter');
             io.exit(1);
           }
           if (endpointOption != null && provider != 'chat-completions') {
@@ -109,6 +123,10 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
           endpoint = provider == 'chat-completions'
               ? _parseChatCompletionsEndpoint(endpointOption)
               : null;
+          if (harness != null && (apiKey != null || apiKeyFile != null)) {
+            $err('Error: $provider uses the local CLI login');
+            io.exit(1);
+          }
           if (apiKeyFile != null && apiKeyFile.isNotEmpty) {
             try {
               final file = io.File(apiKeyFile);
@@ -122,7 +140,9 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
               io.exit(1);
             }
           }
-          if (provider != 'chat-completions' && (apiKey?.isEmpty ?? true)) {
+          if (harness == null &&
+              provider != 'chat-completions' &&
+              (apiKey?.isEmpty ?? true)) {
             $err('Error: --token or --token-file is required for $provider');
             io.exit(1);
           }
@@ -144,43 +164,54 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
         }
 
         final token = apiKey ?? '';
-        final client = switch (provider) {
-          'openai' => OpenAIClient(
-              apiKey: token,
+        final apiModel = model ?? '';
+        final client = switch ((harness, provider)) {
+          (final LocalHarness harness, _) => LocalHarnessClient(
+              harness: harness,
               model: model,
               workers: workers,
               requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
-          'gemini' => GeminiClient(
+          (null, 'openai') => OpenAIClient(
               apiKey: token,
-              model: model,
+              model: apiModel,
               workers: workers,
               requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
-          'claude' => ClaudeClient(
+          (null, 'gemini') => GeminiClient(
               apiKey: token,
-              model: model,
+              model: apiModel,
               workers: workers,
               requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
               timeout: timeout,
             ),
-          'openrouter' => ChatCompletionsClient.openRouter(
+          (null, 'claude') => ClaudeClient(
               apiKey: token,
-              model: model,
+              model: apiModel,
               workers: workers,
               requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
+              cacheSystemPrompt: cacheSystemPrompt,
+              timeout: timeout,
+            ),
+          (null, 'openrouter') => ChatCompletionsClient.openRouter(
+              apiKey: token,
+              model: apiModel,
+              workers: workers,
+              requestsPerMinute: requestsPerMinute,
+              systemPrompt: systemPrompt,
+              cacheSystemPrompt: cacheSystemPrompt,
               timeout: timeout,
             ),
           _ => ChatCompletionsClient(
               apiKey: token,
               endpoint: endpoint!,
-              model: model,
+              model: apiModel,
               workers: workers,
               requestsPerMinute: requestsPerMinute,
               systemPrompt: systemPrompt,
@@ -219,26 +250,28 @@ void main(List<String>? $arguments) => runZonedGuarded<void>(
         // Process each sheet
         $log('Processing ${sheets.length} sheets...');
         try {
+          var failedWrites = 0;
           for (final (:title, :values) in sheets) {
             $log('Processing sheet: $title');
             final rows = extractEmptyCells(title: title, values: values);
             if (rows.isEmpty) continue;
 
             $log('Found ${rows.length} rows to localize in sheet: $title');
-            await for (final row in localizeRows(
+            failedWrites += await localizeSheet(
+              sheets: gateway,
+              title: title,
               rows: rows,
               client: client,
+              workers: workers,
               cellsPerBatch: batch,
-              concurrentRows: requestsPerMinute > 0 ? workers : null,
-            )) {
-              if (row.isEmpty) continue;
-              await updateRow(
-                sheets: gateway,
-                sheetTitle: title,
-                row: row,
-                limiter: limiter,
-              );
-            }
+              writeLimiter: limiter,
+            );
+          }
+          if (failedWrites > 0) {
+            throw SheetsException(
+              'Could not save $failedWrites row(s). '
+              'Rerun to fill the cells that are still empty.',
+            );
           }
           $log(
             'Localization completed successfully '
@@ -306,7 +339,15 @@ ArgParser buildArgumentsParser() => ArgParser()
   )
   ..addOption(
     'provider',
-    allowed: ['openai', 'gemini', 'claude', 'openrouter', 'chat-completions'],
+    allowed: [
+      'openai',
+      'gemini',
+      'claude',
+      'openrouter',
+      'chat-completions',
+      'codex',
+      'claude-code',
+    ],
     help: 'Translation provider. Defaults to OpenAI, or Chat Completions '
         'when --endpoint is set.',
   )
@@ -321,7 +362,8 @@ ArgParser buildArgumentsParser() => ArgParser()
     aliases: const <String>['chatgpt', 'openai', 'api', 'apikey', 'api-key'],
     mandatory: false,
     valueHelp: 'api-key',
-    help: 'API key for the selected provider. Optional for a custom endpoint.',
+    help: 'API key for the selected provider. Optional for a custom endpoint. '
+        'Codex and Claude Code use the local CLI login.',
   )
   ..addOption(
     'token-file',
@@ -351,7 +393,8 @@ ArgParser buildArgumentsParser() => ArgParser()
     ],
     mandatory: false,
     valueHelp: 'model',
-    help: 'Model ID. Required for OpenRouter and custom Chat Completions.',
+    help: 'Model ID. Required for OpenRouter and custom Chat Completions. '
+        'Codex and Claude Code use their default model if omitted.',
   )
   ..addOption(
     'ignore',
@@ -387,6 +430,12 @@ ArgParser buildArgumentsParser() => ArgParser()
     mandatory: false,
     valueHelp: 'path/to/prompt.txt',
     help: 'Path to the system prompt file',
+  )
+  ..addFlag(
+    'cache-system-prompt',
+    negatable: false,
+    help:
+        'Enable provider-side system prompt caching with Claude or OpenRouter.',
   )
   ..addOption(
     'batch',
