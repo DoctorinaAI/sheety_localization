@@ -9,6 +9,7 @@ import 'client.dart';
 import 'localization_run.dart';
 import 'models.dart';
 import 'prompt.dart';
+import 'sheets.dart';
 import 'utils.dart';
 import 'validation.dart';
 
@@ -166,7 +167,8 @@ String? _text(Object? cell) => switch (cell) {
 /// placeholders), the batch is **not** retried as a whole. Instead every failed
 /// language is retried on its own, so a single problematic rare language
 /// cannot take its neighbours down with it.
-/// A fatal provider error stops work and is emitted as a stream error.
+/// A fatal provider error stops new work and emits any partially translated
+/// rows before the stream error.
 Stream<LocalizeRow> localizeRows({
   required List<LocalizeRow> rows,
   required LocalizationClient client,
@@ -175,7 +177,13 @@ Stream<LocalizeRow> localizeRows({
 }) {
   if (rows.isEmpty) return const Stream<LocalizeRow>.empty();
   late final StreamController<LocalizeRow> controller;
+  final activeRows = <LocalizeRow>{};
   final run = LocalizationRun((error, stackTrace) {
+    // A row may have completed some batches before another request failed.
+    // Emit those cells before the error so the consumer can finish writing.
+    for (final row in activeRows) {
+      if (row.hasLocalizedCells) controller.add(row);
+    }
     controller.addError(error, stackTrace);
     unawaited(controller.close());
   });
@@ -262,15 +270,18 @@ Stream<LocalizeRow> localizeRows({
   Future<void> processRows() async {
     while (!run.isStopped && next < rows.length) {
       final row = rows[next++];
+      activeRows.add(row);
       try {
         await localizeOne(row);
-        if (!run.isStopped && row.hasLocalizedCells) controller.add(row);
       } on Object catch (e, stackTrace) {
         if (e case LocalizationApiException(isFatal: true)) {
           run.fail(e, stackTrace);
         } else if (!run.isStopped) {
           $err('Error localizing row "${row.label}": $e');
         }
+      } finally {
+        activeRows.remove(row);
+        if (!run.isStopped && row.hasLocalizedCells) controller.add(row);
       }
     }
   }
@@ -285,4 +296,34 @@ Stream<LocalizeRow> localizeRows({
     onCancel: run.stop,
   );
   return controller.stream;
+}
+
+/// Translates [rows] and saves each row as it becomes available. Returns the
+/// number of rows whose writes failed after retries. Fatal provider errors
+/// propagate after the pending writes have finished.
+Future<int> localizeSheet({
+  required SheetsGateway sheets,
+  required String title,
+  required List<LocalizeRow> rows,
+  required LocalizationClient client,
+  required int workers,
+  required int cellsPerBatch,
+  RateLimiter? writeLimiter,
+}) async {
+  var failedWrites = 0;
+  await for (final row in localizeRows(
+    rows: rows,
+    client: client,
+    cellsPerBatch: cellsPerBatch,
+    concurrentRows: workers,
+  )) {
+    final written = await updateRow(
+      sheets: sheets,
+      sheetTitle: title,
+      row: row,
+      limiter: writeLimiter,
+    );
+    if (!written) failedWrites++;
+  }
+  return failedWrites;
 }

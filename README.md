@@ -1184,9 +1184,9 @@ From then on the manifest tracks ownership.
 
 ## AI-powered localization (`localize`)
 
-Sheety Localization translates missing cells with OpenAI, Gemini, Claude,
-OpenRouter or a custom Chat Completions API. The Google Sheets service account
-needs **Editor** access to write the translations.
+Sheety Localization translates missing cells with OpenAI, Gemini, Anthropic,
+OpenRouter, a custom Chat Completions API, or a local Codex or Claude Code CLI.
+The Google Sheets service account needs **Editor** access to write the translations.
 
 ### Basic command
 
@@ -1209,6 +1209,8 @@ dart pub global run sheety_localization:localize \
 | `claude` | Anthropic Messages | `claude-sonnet-4-6` |
 | `openrouter` | OpenRouter Chat Completions | Pass a model ID such as `google/gemini-3.8-flash` |
 | `chat-completions` | Custom OpenAI-compatible Chat Completions | Pass the model ID used by your server |
+| `codex` | Local Codex CLI | The CLI's default |
+| `claude-code` | Local Claude Code CLI | The CLI's default |
 
 Use a model that supports structured output with JSON Schema. OpenRouter
 routes requests only to providers supporting the requested parameters.
@@ -1233,6 +1235,37 @@ Passing `--endpoint` selects `chat-completions` by default. Supply the full
 HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
 `--token-file` or `--token` if the server uses Bearer authentication.
 
+### Use a local CLI
+
+Install and authenticate `codex` or `claude` and make the executable available
+on `PATH`. The integration was tested with Codex 0.179.0 and Claude Code
+2.1.353. Pass the Google Sheets credentials as usual and omit `--token` and
+`--token-file` to use the CLI's authentication.
+
+```bash
+dart pub global run sheety_localization:localize \
+  --sheet="$SHEET_ID" --provider=codex --batch=6 --workers=2
+dart pub global run sheety_localization:localize \
+  --sheet="$SHEET_ID" --provider=claude-code --batch=6 --workers=2
+```
+
+Each request runs in a temporary directory and returns structured JSON. Use
+`--model` to override the CLI's default model or `--requests-per-minute` to
+stay within the account's request limits.
+
+### Cache the system prompt
+
+Keep `--prompt` content stable across requests to let providers reuse it.
+OpenAI uses an automatic cache with a stable key for the configured system
+prompt, and Gemini can cache repeated prefixes implicitly. Local Codex and
+Claude Code use their own caching when available. Cache hits depend on the
+provider, model, prompt length and request timing.
+
+Use `--cache-system-prompt` to opt in to explicit prompt caching for the
+Anthropic API and supported Anthropic and Gemini models via OpenRouter.
+Check the provider's minimum prompt size and cache pricing before enabling it.
+Every request still includes the current source text and target languages.
+
 ### Localize option definitions
 
 - `--credentials` (or `-c`):
@@ -1250,13 +1283,12 @@ HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
 - `--model` (or `-m`):
   Model ID. Required for OpenRouter and custom Chat Completions.
 - `--batch` (or `-b`):
-  Number of languages to translate per single API call. Defaults to `3`. Higher values are faster but may reduce quality for weaker models. Range: 1–20.
+  Number of languages per request. Defaults to `3`. Higher values are faster but may reduce quality for weaker models. Range: 1–20.
 - `--workers` (or `-w`):
-  Number of concurrent API requests. Defaults to `6`, max `14`.
+  Maximum number of concurrent requests and rows in progress. Defaults to `6`, max `14`.
 - `--requests-per-minute`:
   Maximum request starts per minute, including retries. Defaults to `0`
-  for no fixed limit. With a limit set, at most `--workers` rows are in
-  progress so completed rows can be saved throughout a long run.
+  for no fixed limit.
 - `--timeout`:
   Hard timeout of a single model request, in seconds. Defaults to `120`, range 10–900. A request that the model never finishes is aborted instead of stalling a worker forever.
 - `--ignore` (or `-i`):
@@ -1272,7 +1304,12 @@ HTTP(S) URL. The server must accept `response_format.type=json_schema`. Add
 
 Provider errors that apply to the entire run, such as invalid credentials,
 denied access, an unknown model, exhausted billing credits or a permanently
-moved endpoint, stop `localize` with an error and exit code `1`. Ordinary rate
+moved endpoint, stop `localize` with an error and exit code `1`. The command
+first writes validated translations from rows already in progress. Run it
+again after resolving the error to resume from the remaining empty cells.
+Google Sheets write failures are retried when possible and reported in the
+exit status. OpenRouter requests use an output token limit based on the
+number of languages, so short requests reserve fewer credits. Ordinary rate
 limits (`429`), timeouts and temporary server failures such as `503` are retried
 with backoff. `Retry-After` can pause all new requests to the provider. Rate
 limits can also use `X-RateLimit-Reset`.

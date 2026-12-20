@@ -1,3 +1,10 @@
+## 0.9.0
+
+- **FIX** `localize` saves validated cells from in-progress rows before reporting a fatal provider error. It limits active rows even without request pacing so Sheets receives complete rows throughout a large run. Failed Sheets writes are reported with a nonzero exit code after the remaining rows have been processed.
+- **ADDED** `--provider=codex` and `--provider=claude-code` translate with a locally installed, authenticated CLI and structured output.
+- **ADDED** OpenAI requests use a stable prompt cache key. `--cache-system-prompt` enables native system-prompt caching for Anthropic and supported OpenRouter routes.
+- **FIX** OpenRouter requests set an output token budget based on the language batch size to avoid reserving the model's full output limit for short translations.
+
 ## 0.8.2
 
 - **FIX** `localize` exits with code `1` and cancels pending provider work when the provider reports invalid credentials, denied access, an unknown model, exhausted credits, or an unsupported option that applies to every request. Permanent endpoint redirects also stop the run and report a URL error.

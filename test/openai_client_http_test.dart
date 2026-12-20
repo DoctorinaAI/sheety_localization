@@ -112,8 +112,48 @@ void main() {
     final body = server.bodies.single;
     expect(body['model'], 'gpt-5-mini');
     expect(body['max_output_tokens'], isA<int>());
+    expect(body, isNot(contains('prompt_cache_key')));
     // The prompt that goes over the wire must name the language.
     expect(jsonEncode(body), contains('Ukrainian'));
+  });
+
+  test('routes different rows with the same system prompt to one cache',
+      () async {
+    final server = await FakeOpenAI.start((request, _) {
+      request.response.write(okBody({'de': 'Hallo'}));
+    });
+    addTearDown(server.close);
+
+    final first = request(['de']);
+    final second = buildLocalizationPrompt(
+      label: 'farewell',
+      source: 'Goodbye',
+      languages: const ['fr'],
+    );
+    OpenAIClient client(String systemPrompt) => OpenAIClient(
+          apiKey: 'test-key',
+          endpoint: server.endpoint,
+          systemPrompt: systemPrompt,
+        );
+    await client('Shared project instructions')(
+      prompt: first.prompt,
+      schema: first.schema,
+    );
+    await client('Shared project instructions')(
+      prompt: second.prompt,
+      schema: second.schema,
+    );
+    await client('Revised project instructions')(
+      prompt: first.prompt,
+      schema: first.schema,
+    );
+
+    final [original, nextRow, revised] = server.bodies;
+    final cacheKey = original['prompt_cache_key'];
+    expect(cacheKey, matches(r'^sheety-[0-9a-f]{32}$'));
+    expect(nextRow['prompt_cache_key'], cacheKey);
+    expect(revised['prompt_cache_key'], isNot(cacheKey));
+    expect(original['input'], isNot(nextRow['input']));
   });
 
   test('omits the sampling parameters a gpt-5 model rejects', () async {
